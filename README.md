@@ -372,6 +372,16 @@ Two endpoints are tried in turn; if both fail it says so rather than guessing.
 
 For a fixed desk, `-c` remains the best option: exact, private, no lookup.
 
+`--ip-of ADDRESS` is `--ip` for another address: where a device that reaches
+you from elsewhere is, say a voice assistant on a lab's Wi-Fi asking a server at
+home for its weather. Only a public address is accepted - a private, local or
+reserved one is refused before anything is sent, since no lookup service can
+place it - and it tells the service that address, like `--ip`.
+
+`--no-pin` makes `-c`, `-p`, `--ip`, `--ip-of` or `-g` count for this run only:
+nothing is remembered, so another program can ask about anywhere without moving
+the spot you pinned.
+
 On Android it needs the `termux-api` package **and** the matching Termux:API app. The two
 Termux distributions are signed differently, so the companion must come from the
 same source as Termux itself — an F-Droid Termux:API will not pair with a Play
@@ -452,6 +462,9 @@ lowpingnews [CATEGORY] [flags]
   -l         list sources                 --no-color no colour
 
   weather    -g GPS fix   -c LAT,LON   --label NAME   -C celsius
+             --ip         --ip-of ADDRESS   --no-pin
+
+  --json     a news list, weather or radio as one line of JSON
 ```
 
 Item numbers refer to the last list you printed.
@@ -581,6 +594,40 @@ down to a plainer one and remembers what worked.
 Config lives outside the cache, so clearing the cache never eats your feed list.
 `XDG_CONFIG_HOME`, `XDG_CACHE_HOME` and `XDG_DATA_HOME` are honoured where set,
 `%APPDATA%`/`%LOCALAPPDATA%` on Windows.
+
+## For other programs: `--json`
+
+```sh
+lowpingnews top --json -t                 # the list, as data
+lowpingnews weather --json -c 40.9,-73.4 --no-pin
+lowpingnews radio --json --ip-of ADDRESS --no-pin
+```
+
+`--json` prints one line of JSON instead of the screen: the same items,
+forecast and warnings, chosen by the same rules and through the same cleaning.
+It works for a news list (any category, `-q` and `saved`), `weather` and
+`radio`, and refuses anything else rather than half-working.
+
+- **A list** is `{"v": 1, "kind": "news", "items": [...]}`, each item with its
+  number, source, title, summary, link, `published` and `age_s` (both null when
+  the date is unknown - never "just now"), and whether it is unread or saved to
+  read offline. The numbers are the screen's: `-r N` reads the one a program
+  picked.
+- **Weather** has `now`, `sun`, `next` (the next 24 hours, with the rain
+  outlook: chance, when, the expected total), `hours` and `days`. A reading not
+  reported is `null`, never 0: no humidity is not 0%, no wind is not calm, and
+  `next.rain.expected` is null when no hour reported a chance. The first day
+  says `rest_of_today_only` when its rain and sky cover only the hours ahead, as
+  the screen's `*` does. `radio_alerts` lists warnings the radio found here in
+  the last hour, and is `null` when it has not checked - not an empty list.
+- **Radio** has `alerts_status`: `checked`, or `unknown` with `alerts: null`
+  when weather.gov could not be reached - never an empty list, which would read
+  as all-clear - then the forecast periods, and the same exit status as the
+  screen: 0 checked, 1 no NOAA coverage, 2 alerts unknown.
+- Every document says which spot it used and how it was set (`place.via`,
+  `city_level` for a network address), and how old the data is.
+
+`"v"` changes only if a field changes meaning; new fields may appear.
 
 ## Place names
 

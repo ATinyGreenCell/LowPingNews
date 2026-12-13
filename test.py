@@ -4101,6 +4101,182 @@ def t_the_site_workflow_cannot_get_stuck_and_holds_no_spare_rights(env, srv):
     assert re.search(r"persist-credentials:\s*false", jobs["build"]), "the build keeps no git credentials"
 
 
+# ---------------------------------------------------------------- --json
+def _json_run(binary, env, *args):
+    """(parsed JSON or None, stderr, exit status) from the real program."""
+    p = subprocess.run([binary or NEWS] + list(args), stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, env=env)
+    err = p.stderr.decode("utf-8", "replace")
+    assert "Traceback" not in err, "crashed: " + err.strip()[-300:]
+    out = p.stdout.decode("utf-8", "replace")
+    assert out.count("\n") <= 1, "--json must be one line of JSON: %r" % out[:200]
+    return (json.loads(out) if out.strip() else None), err, p.returncode
+
+
+def _iso_utc(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+def _loc_file(env):
+    import glob
+    return glob.glob(os.path.join(env["XDG_CONFIG_HOME"], "*", "loc.json"))
+
+
+def _json_forecast(rain=True):
+    """The weather section's first fixture (a later _forecast of another shape
+    shadows its name by the time these tests run)."""
+    hour = int(time.time()) // 3600 * 3600
+    d0 = hour - (hour % 86400)
+    pop = [0, 0, 5, 80, 60, 10] + [0] * 18 if rain else [0] * 24
+    amt = [0, 0, 0, .3, .2, 0] + [0] * 18 if rain else [0] * 24
+    return {"utc_offset_seconds": 0,
+            "current": {"time": hour, "temperature_2m": 64, "apparent_temperature": 62,
+                        "weather_code": 2, "wind_speed_10m": 6, "wind_gusts_10m": 18,
+                        "wind_direction_10m": 270, "relative_humidity_2m": 70, "is_day": 1},
+            "hourly": {"time": [hour + i * 3600 for i in range(24)],
+                       "temperature_2m": [60 + i * 0.3 for i in range(24)],
+                       "precipitation_probability": pop, "precipitation": amt,
+                       "weather_code": [2] * 24},
+            "daily": {"time": [d0 + i * 86400 for i in range(7)],
+                      "weather_code": [61, 3, 3, 0, 80, 1, 95],
+                      "temperature_2m_max": [70] * 7, "temperature_2m_min": [55] * 7,
+                      "precipitation_probability_max": [85, 5, 0, 0, 65, 20, 55],
+                      "precipitation_sum": [.5, 0, 0, 0, .4, 0, .3],
+                      "sunrise": [d0 + 6 * 3600 + i * 86400 for i in range(7)],
+                      "sunset": [d0 + 19 * 3600 + i * 86400 for i in range(7)]}}
+
+
+def _wx_ip_binary(srv, tmp):
+    """_wx_binary, with the per-address IP lookups pointed at the local server too."""
+    b = _wx_binary(srv, tmp)
+    src = io.open(b, encoding="utf-8").read()
+    base = srv.url("").rstrip("/")
+    src = src.replace('"https://ipapi.co/%s/json/"', '"%s/ipapi/%%s/json/"' % base)
+    src = src.replace('"https://ipwho.is/%s"', '"%s/ipwho/%%s"' % base)
+    io.open(b, "w", encoding="utf-8").write(src)
+    return b
+
+
+@test
+def t_json_list_is_the_screen_list_as_data(env, srv):
+    now = int(time.time())
+    srv.feed("/f", [item("Older &#8238;story", _iso_utc(now - 7200), body="Body &lt;b&gt;two&lt;/b&gt;"),
+                    item("Newest story", _iso_utc(now - 60), link="javascript:alert(1)"),
+                    item("Undated story")])
+    sources(env, [{"id": "f", "name": "Feed", "url": srv.url("/f"), "cats": ["top"]}])
+    doc, err, rc = _json_run(None, env, "--json")
+    assert rc == 0 and doc["kind"] == "news" and doc["v"] == 1, (rc, err)
+    titles = [i["title"] for i in doc["items"]]
+    assert titles[:2] == ["Newest story", "Older story"], "the screen's order, escapes removed: %r" % titles
+    assert [i["n"] for i in doc["items"]] == list(range(1, len(titles) + 1)), doc["items"]
+    first = doc["items"][0]
+    assert first["link"] is None, "only http(s) links, as on screen"
+    assert first["unread"] is True and 0 <= first["age_s"] < 600 and first["published"], first
+    undated = [i for i in doc["items"] if i["title"] == "Undated story"][0]
+    assert undated["age_s"] is None and undated["published"] is None, "an unknown date is not 'just now'"
+    assert doc["items"][1]["summary"] == "Body two", doc["items"][1]
+    import glob
+    last = json.load(open(glob.glob(os.path.join(env["XDG_CACHE_HOME"], "*", "last.json"))[0]))
+    assert [x["ti"] for x in last][0] == "Newest story" and len(last) == len(titles), \
+        "-r N must read what --json numbered N"
+    doc, _e, rc = _json_run(None, env, "--json", "-t", "--offline")
+    assert rc == 0 and all(i["summary"] is None for i in doc["items"]), "-t: headlines only"
+
+
+@test
+def t_json_weather_keeps_unreported_readings_unknown(env, srv):
+    tmp = tempfile.mkdtemp()
+    try:
+        fc = _json_forecast(rain=True)
+        fc["current"]["relative_humidity_2m"] = None
+        fc["current"]["wind_speed_10m"] = None
+        srv.json("/fc", fc)
+        b = _wx_binary(srv, tmp)
+        doc, err, rc = _json_run(b, env, "weather", "--json", "-c", "40.9,-73.4", "--label", "Bench", "--no-pin")
+        assert rc == 0 and doc["kind"] == "weather", (rc, err)
+        assert doc["place"] == {"label": "Bench", "lat": 40.9, "lon": -73.4, "via": "pinned", "city_level": False}
+        now = doc["now"]
+        assert now["humidity"] is None and now["wind"]["speed"] is None, "not reported must stay unknown, never 0"
+        assert now["wind"]["gusts"] is None, "a gust is only worth saying against a known mean"
+        assert now["temperature"] == 64 and now["feels_like"] == 62 and now["wind"]["from"] == "W"
+        rain = doc["next"]["rain"]
+        assert rain["expected"] is True and rain["chance"] == 80 and rain["total"] == 0.5, rain
+        assert len(doc["days"]) == 7 and len(doc["hours"]) == 24
+        assert doc["radio_alerts"] is None, "no recent radio check here: unknown, not an empty all-clear"
+        assert not _loc_file(env), "--no-pin remembered the location"
+        fc["current"]["wind_speed_10m"] = 6
+        srv.json("/fc", fc)
+        doc, _e, _rc = _json_run(b, env, "weather", "--json", "-c", "40.9,-73.4", "-f")
+        assert doc["now"]["wind"] == {"from": "W", "speed": 6, "gusts": 18}, doc["now"]["wind"]
+        assert _loc_file(env), "-c without --no-pin pins, as before"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+@test
+def t_json_radio_orders_alerts_and_hides_drills(env, srv):
+    b, tmp = _nws_env(srv)
+    try:
+        _nws_serve(srv, alerts=[_nws_alert("Wind Advisory", sev="Moderate"), _nws_alert("Flood Warning"),
+                                _nws_alert("Tornado Warning", sev="Extreme", status="Test")])
+        doc, err, rc = _json_run(b, env, "radio", "--json", "-c", "40.9,-73.4", "--no-pin")
+        assert rc == 0 and doc["alerts_status"] == "checked", (rc, err)
+        assert [x["event"] for x in doc["alerts"]] == ["Flood Warning", "Wind Advisory"], doc["alerts"]
+        assert doc["office"] == "OKX" and doc["zone"] == "NYZ078" and doc["near"] == "Huntington NY"
+        assert [p_["name"] for p_ in doc["forecast"]["periods"]] == ["Today", "Tonight"]
+        assert doc["alerts"][0]["until"] and doc["alerts"][0]["instruction"].startswith("Turn around")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+@test
+def t_json_radio_never_turns_unknown_into_all_clear(env, srv):
+    b, tmp = _nws_env(srv)
+    try:
+        _nws_serve(srv, alerts=[])
+        srv.routes["/alerts/active"] = _h503
+        doc, _e, rc = _json_run(b, env, "radio", "--json", "-c", "40.9,-73.4", "--no-pin")
+        assert rc == 2 and doc["alerts_status"] == "unknown" and doc["alerts"] is None, doc
+        assert doc["forecast"]["periods"], "a dead alert feed must not hide the forecast"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+@test
+def t_ip_of_locates_that_address_and_never_a_private_one(env, srv):
+    tmp = tempfile.mkdtemp()
+    try:
+        srv.json("/fc", _json_forecast(rain=False))
+        srv.json("/ipapi/8.8.8.8/json/", {"latitude": 37.4, "longitude": -122.1, "city": "Mountain View"})
+        b = _wx_ip_binary(srv, tmp)
+        for bad in ("10.0.0.1", "127.0.0.1", "192.168.1.5", "100.64.0.1", "::1", "fe80::1",
+                    "not-an-ip", "8.8.8.8/../x", "8.8.8.8?x=1", "8.8.8.8 x"):
+            doc, err, rc = _json_run(b, env, "weather", "--json", "--ip-of", bad, "--no-pin")
+            assert rc != 0 and doc is None and "public IP" in err, (bad, rc, err)
+        assert not any(p_.startswith(("/ipapi", "/ipwho")) for p_, _h in srv.seen), \
+            "an address that isn't public was sent to a lookup service"
+        doc, err, rc = _json_run(b, env, "weather", "--json", "--ip-of", "8.8.8.8", "--no-pin")
+        assert rc == 0, err
+        assert doc["place"]["via"] == "ip" and doc["place"]["city_level"] is True
+        assert doc["place"]["label"] == "Mountain View" and doc["place"]["lat"] == 37.4
+        assert not _loc_file(env)
+        out, err, rc = run(env, "weather", "--ip", "--ip-of", "8.8.8.8")
+        assert rc != 0 and "one location source" in err
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+@test
+def t_json_is_refused_where_it_would_half_work(env, srv):
+    for args in (("tides", "--json"), ("signal", "--json"), ("-r", "1", "--json"),
+                 ("--json", "--stream"), ("--json", "--cost"), ("--json", "-l")):
+        out, err, rc = run(env, *args)
+        assert rc == 2 and "--json is for" in err and not out.strip(), (args, rc, err)
+    for flag in (("--ip-of", "8.8.8.8"), ("--no-pin",)):
+        out, err, rc = run(env, "--json", *flag)
+        assert rc == 2 and flag[0] in err, "a location flag on the news list must not pass silently: %r" % (flag,)
+
+
 @test
 def t_version_is_consistent(env, srv):
     m = load()
