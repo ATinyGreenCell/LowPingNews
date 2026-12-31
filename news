@@ -568,6 +568,12 @@ def extract(raw):
 SKEW = 300                 # clocks disagree by this much without it meaning anything
 
 
+def elsewhere(path):
+    """Where a --no-pin run saves what it fetched for another spot: beside your
+    own copy, so a program asking about elsewhere never replaces it."""
+    return path[:-5] + "-elsewhere.json"
+
+
 def age_of(t):
     """Seconds since t. A stamp in the future means the clock was wrong when
     it was written; `now - t < ttl` would then call it fresh forever, so a
@@ -1627,11 +1633,33 @@ def place_label(r):
     return ", ".join(bits)[:60]
 
 
-def ip_fix(timeout=12):
-    """Coarse, city-level, and it tells a third party your IP. Opt-in only."""
-    for url, la, lo, ac in (
-            ("https://ipapi.co/json/", "latitude", "longitude", "city"),
-            ("https://ipwho.is/", "latitude", "longitude", "city")):
+def public_ip(s):
+    """A public IP address in its canonical form, or None. Never a private,
+    loopback, link-local or reserved one (no geolocation service can place
+    those), and never text that could reshape the request it goes into."""
+    import ipaddress
+    s = str(s or "").strip()
+    if "%" in s:                       # an IPv6 zone ("fe80::1%eth0") can carry any text at all
+        return None
+    try:
+        ip = ipaddress.ip_address(s)
+    except ValueError:
+        return None
+    ip = getattr(ip, "ipv4_mapped", None) or ip     # how a server listening on IPv6 sees an IPv4 caller
+    return ip.compressed if ip.is_global and not ip.is_multicast else None
+
+
+def ip_fix(timeout=12, addr=None):
+    """Coarse, city-level, and it tells a third party your IP - or, with addr
+    (already checked by public_ip), that address: where a device that reaches
+    you from elsewhere is. Opt-in only."""
+    if addr is None:
+        tries = (("https://ipapi.co/json/", "latitude", "longitude", "city"),
+                 ("https://ipwho.is/", "latitude", "longitude", "city"))
+    else:
+        tries = (("https://ipapi.co/%s/json/" % addr, "latitude", "longitude", "city"),
+                 ("https://ipwho.is/%s" % addr, "latitude", "longitude", "city"))
+    for url, la, lo, ac in tries:
         try:
             raw, _, _w, _p = get(url, timeout, cap=65536)
             j = json.loads(raw)
@@ -1729,8 +1757,11 @@ def _store_fix(j, label=None):
 
 def wx_locate(a):
     """Follow the device by default. A location is only sticky if you pinned it
-    on purpose with -c; otherwise a stale fix is refreshed quietly."""
-    if getattr(a, "coords", None):
+    on purpose with -c; otherwise a stale fix is refreshed quietly. With
+    --no-pin, a location given here is used for this run only and nothing is
+    remembered: another program can ask about anywhere without moving yours."""
+    keep = not getattr(a, "nopin", False)
+    if getattr(a, "coords", None) is not None:     # "" is a mistake, not "my saved spot"
         try:
             la, lo = [float(x) for x in a.coords.replace(" ", "").split(",")]
         except Exception:
@@ -1741,10 +1772,13 @@ def wx_locate(a):
              "label": clean(str(getattr(a, "label", None) or ""), 60) or None,
              "via": "pinned",
              "t": int(time.time())}
-        jwrite(WXLOC, d)
+        if keep:
+            jwrite(WXLOC, d)
         return d
 
-    if getattr(a, "place", None):
+    if getattr(a, "place", None) is not None:
+        if not a.place.strip():
+            sys.exit("news: -p needs a place name")
         try:
             hits = geocode(a.place)
         except Exception as e:
@@ -1758,12 +1792,27 @@ def wx_locate(a):
              "label": clean(str(getattr(a, "label", None) or ""), 60)
                       or place_label(top) or None,
              "via": "place", "t": int(time.time())}
-        jwrite(WXLOC, d)
+        if keep:
+            jwrite(WXLOC, d)
         others = [place_label(r) for r in hits[1:4]
                   if place_label(r) != place_label(top)]
         if others:                          # ambiguity is the user's to resolve
             sys.stderr.write("  also matched: %s\n" % "; ".join(others))
         return d
+
+    if getattr(a, "ip_of", None) is not None:
+        addr = public_ip(a.ip_of)
+        if not addr:
+            sys.exit("news: --ip-of needs a public IP address (not a private, local or "
+                     "reserved one)")
+        j = ip_fix(addr=addr)
+        if not j:
+            sys.exit("news: IP lookup failed for %s. Pin a location instead:\n"
+                     "  lowpingnews weather -c 40.900,-73.412 --label 'Home'" % addr)
+        fix = _store_fix(j, getattr(a, "label", None) or (j.get("_place") or None))
+        if keep:
+            jwrite(WXLOC, fix)
+        return fix
 
     if getattr(a, "iploc", False):
         j = ip_fix()
@@ -1771,7 +1820,8 @@ def wx_locate(a):
             sys.exit("news: IP lookup failed. Pin a location instead:\n"
                      "  lowpingnews weather -c 40.900,-73.412 --label 'Home'")
         fix = _store_fix(j, getattr(a, "label", None) or (j.get("_place") or None))
-        jwrite(WXLOC, fix)
+        if keep:
+            jwrite(WXLOC, fix)
         return fix
 
     if getattr(a, "gps", False):
@@ -1783,7 +1833,8 @@ def wx_locate(a):
         if not j:
             sys.exit("news: %s" % err)
         d = _store_fix(j, getattr(a, "label", None))   # a fresh fix clears the pin
-        jwrite(WXLOC, d)
+        if keep:
+            jwrite(WXLOC, d)
         return d
 
     d = jread(WXLOC, {})
@@ -1859,11 +1910,15 @@ def nws_alerts_live(alerts, now=None):
     return keep, gone
 
 
-def nws_fetch(loc, fresh, marine=None):
+def nws_fetch(loc, fresh, marine=None, keep=True):
     """-> dict with point, alerts, periods, marine text, and how fresh each is.
-    Each part fails on its own: a dead forecast must never hide a warning."""
-    c = jread(NWSC, {})
+    Each part fails on its own: a dead forecast must never hide a warning. With
+    keep=False (a --no-pin run) another spot is saved beside yours."""
+    path, c = NWSC, jread(NWSC, {})
     key_ = "%.4f,%.4f" % (loc["lat"], loc["lon"])
+    if not keep and c.get("key") != key_:
+        path = elsewhere(NWSC)
+        c = jread(path, {})
     if c.get("key") != key_:
         c = {"key": key_}
     now = time.time()
@@ -1880,6 +1935,7 @@ def nws_fetch(loc, fresh, marine=None):
             pr = d.get("properties") or {}
             fc = str(pr.get("forecast") or "")
             if not fc.startswith(NWS + "/"):     # only ever follow links to NWS itself
+                out["uncovered"] = True
                 raise ValueError("no forecast office for this spot")
             rel = ((pr.get("relativeLocation") or {}).get("properties") or {})
             office = str(pr.get("gridId") or "")
@@ -1890,6 +1946,8 @@ def nws_fetch(loc, fresh, marine=None):
                           "zone": zone if re.match(r"^[A-Z]{2}Z\d{3}$", zone) else ""}
         except Exception as e:
             out["err"]["point"] = nws_why(e)
+            if getattr(e, "code", None) == 404:  # its answer for a spot it does not serve; anything
+                out["uncovered"] = True          # else is a failure to answer, not "no coverage"
     if stale("alerts", NWS_ALERT_TTL) and not OFFLINE[0]:
         try:
             d, w = nws_get("%s/alerts/active?point=%s" % (NWS, key_), 1024 * 1024)
@@ -1938,11 +1996,32 @@ def nws_fetch(loc, fresh, marine=None):
                            "text": clean_alert(raw.decode("utf-8", "replace"), 6000, keep_lines=True)}
         except Exception as e:
             out["err"]["marine"] = nws_why(e)
-    jwrite(NWSC, c)
+    jwrite(path, c)
     if out["wire"]:
         net_log([(True, 0, out["wire"])])
     out.update(c)
     return out
+
+
+def nws_current(r):
+    """Whether the alert list stands for now: checked in the last ten minutes,
+    with no failed check since. Otherwise it is only what was known then, and an
+    empty one must never pass for an all-clear."""
+    al = r.get("alerts")
+    return (al is not None and "alerts" not in (r.get("err") or {})
+            and 0 <= age_secs(al.get("t")) < NWS_ALERT_TTL * 2)
+
+
+def nws_recent(loc):
+    """The alert list for this spot if the radio checked it within the hour -
+    yours, or one a --no-pin run saved - else None."""
+    key_ = "%.4f,%.4f" % (loc["lat"], loc["lon"])
+    for path in (NWSC, elsewhere(NWSC)):
+        c = jread(path, {})
+        al = c.get("alerts") or {}
+        if c.get("key") == key_ and al.get("t") and age_of(al["t"]) < 3600:
+            return al
+    return None
 
 
 def nws_why(e):
@@ -1973,14 +2052,8 @@ def radio_banner(loc):
     """For `weather`: warnings the radio found here recently, from its cache.
     Costs nothing; silent when the check is over an hour old, so a stale copy
     can never pass for current."""
-    c = jread(NWSC, {})
-    if c.get("key") != "%.4f,%.4f" % (loc["lat"], loc["lon"]):
-        return []
-    al = c.get("alerts") or {}
-    if not al.get("t") or age_of(al["t"]) >= 3600:
-        return []
-    live, _gone = nws_alerts_live(al.get("list") or [])
-    return live
+    al = nws_recent(loc)
+    return nws_alerts_live(al.get("list") or [])[0] if al else []
 
 
 # ---- tides --------------------------------------------------------------
@@ -2534,12 +2607,15 @@ def radio_show(a, P, loc, r):
             "where you are:" % ago(age_secs(loc.get("t"))), P["yel"])
         say("lowpingnews radio -c LAT,LON --label NAME", P["b"], "    ")
     errs = r.get("err") or {}
-    if "point" in errs and not pt:
+    al = r.get("alerts")
+    live, gone = nws_alerts_live((al or {}).get("list") or [])
+    # only weather.gov can say it does not cover a spot: when the lookup merely
+    # failed, the alerts were asked for separately and may well be here
+    if r.get("uncovered") and not pt and not live:
         print()
         say("No NOAA coverage here: " + errs["point"], P["red"])
         return 1
     # ---- alerts: first, always, and honest about how old they are
-    al = r.get("alerts")
     rc_ = 0
     print()
     if al is None:
@@ -2547,9 +2623,9 @@ def radio_show(a, P, loc, r):
         print("  " + P["red"](B("ALERTS UNKNOWN")))
         say("Could not reach weather.gov (%s). This is not an all-clear." % errs.get("alerts", "offline"))
     else:
-        live, gone = nws_alerts_live(al.get("list") or [])
         age_ = age_secs(al.get("t"))
-        old = age_ >= NWS_ALERT_TTL * 2 or "alerts" in errs
+        old = not nws_current(r)
+        rc_ = 2 if old else 0                   # the status scripts read: could not be checked
         if not live:
             print("  " + P["grn"](B("No active alerts")))
         else:
@@ -2625,15 +2701,18 @@ def radio_show(a, P, loc, r):
     return rc_
 
 
-def wx_fetch(loc, unit, fresh):
-    """One gzipped Open-Meteo call, cached like any feed."""
-    c = jread(WXC, {})
-    fresh_enough = (not fresh and c.get("t")
-                    and age_of(c.get("t")) < WXTTL
-                    and c.get("u") == unit
-                    and abs((c.get("lat") or 999) - loc["lat"]) < .03
-                    and abs((c.get("lon") or 999) - loc["lon"]) < .03)
-    if fresh_enough:
+def wx_fetch(loc, unit, fresh, keep=True):
+    """One gzipped Open-Meteo call, cached like any feed. With keep=False (a
+    --no-pin run) another spot's forecast is saved beside yours."""
+    def for_here(c, within):
+        return bool(c.get("d")) and c.get("u") == unit and all(
+            _fin(c.get(k), -180, 180) is not None and abs(c[k] - loc[k]) < within for k in ("lat", "lon"))
+
+    path, c = WXC, jread(WXC, {})
+    if not keep and not for_here(c, .03):
+        path = elsewhere(WXC)
+        c = jread(path, {})
+    if not fresh and age_of(c.get("t")) < WXTTL and for_here(c, .03):
         return c["d"], 0, age_secs(c.get("t")), False
     q = ("latitude=%s&longitude=%s&current=temperature_2m,apparent_temperature,"
          "weather_code,wind_speed_10m,wind_gusts_10m,wind_direction_10m,"
@@ -2641,7 +2720,7 @@ def wx_fetch(loc, unit, fresh):
          "&hourly=temperature_2m,precipitation_probability,precipitation,weather_code"
          "&daily=weather_code,temperature_2m_max,temperature_2m_min,"
          "precipitation_probability_max,precipitation_sum,sunrise,sunset"
-         "&forecast_hours=24&forecast_days=7"
+         "&forecast_hours=25&forecast_days=7"    # 25: at 00:20, today's last hour is the 25th
          "&timeformat=unixtime&timezone=auto&temperature_unit=%s&wind_speed_unit=%s"
          "&precipitation_unit=%s&cell_selection=land"
          % (loc["lat"], loc["lon"], unit,
@@ -2655,14 +2734,26 @@ def wx_fetch(loc, unit, fresh):
         d = wx_clean(d0)
         if d is None:                      # never let a broken reply replace a good forecast
             raise ValueError("an incomplete forecast came back")
-        jwrite(WXC, {"t": int(time.time()), "u": unit, "lat": loc["lat"],
-                     "lon": loc["lon"], "d": d})
+        jwrite(path, {"t": int(time.time()), "u": unit, "lat": loc["lat"],
+                      "lon": loc["lon"], "d": d})
         net_log([(True, 0, wire)])
         return d, wire, 0, False
     except Exception as e:
-        if c.get("d"):                     # offline: stale beats nothing
+        # offline: stale beats nothing - but only for this area (~25 km) and in this
+        # unit. Another city's numbers under this one's name are worse than none.
+        saved = [c, jread(WXC, {}), jread(elsewhere(WXC), {})]
+        near = [x for x in saved if for_here(x, .25)]
+        if near:
+            c = min(near, key=lambda x: age_of(x.get("t")))
             net_log([(False, 0, 0)])
             return c["d"], 0, age_secs(c.get("t")), True
+        c = next((x for x in saved if x.get("d") and x.get("u") and _fin(x.get("lat")) is not None
+                  and _fin(x.get("lon")) is not None), None)
+        if c:
+            sys.exit("news: no forecast for this spot (%s). The one saved is for another%s:\n"
+                     "  lowpingnews weather --offline --no-pin -c %s,%s%s"
+                     % (str(e)[:60], "" if c["u"] == unit else " or in another unit",
+                        c["lat"], c["lon"], " -C" if c["u"] == "celsius" else ""))
         sys.exit("news: no forecast and no cache (%s)" % str(e)[:60])
 
 
@@ -2684,7 +2775,7 @@ def wx_clean(d):
     t0, temp = _fin(cu.get("time"), 1e8, 1e11), _fin(cu.get("temperature_2m"), -150, 150)
     if t0 is None or temp is None:
         return None                              # no reading now: nothing to show
-    cur = {"time": int(t0), "temperature_2m": temp, "is_day": cu.get("is_day") if cu.get("is_day") in (0, 1) else 1}
+    cur = {"time": int(t0), "temperature_2m": temp, "is_day": cu.get("is_day") if cu.get("is_day") in (0, 1) else None}
     for k, lo, hi in (("apparent_temperature", -150, 150), ("relative_humidity_2m", 0, 100), ("wind_speed_10m", 0, 500),
                       ("wind_gusts_10m", 0, 500), ("wind_direction_10m", 0, 360), ("weather_code", 0, 99)):
         cur[k] = _fin(cu.get(k), lo, hi)
@@ -2732,6 +2823,77 @@ def rainbar(p, asc):
                    else ch[min(7, int(x / 100 * 7.999))] for x in p)
 
 
+def wx_wind(cu):
+    """Wind as it is said: an 8-point direction ("" if not reported), the speed
+    (None if not reported - never "calm"), and the gust only when it is worth
+    saying, more than 3 above the mean (None otherwise)."""
+    wd = (["N", "NE", "E", "SE", "S", "SW", "W", "NW"][int((cu["wind_direction_10m"] + 22.5) % 360 // 45)]
+          if cu["wind_direction_10m"] is not None else "")
+    spd = round(cu["wind_speed_10m"]) if cu["wind_speed_10m"] is not None else None
+    gust = cu["wind_gusts_10m"]
+    if gust is None or spd is None or round(gust) <= spd + 3:      # only worth saying when it is gusty
+        return wd, spd, None
+    return wd, spd, round(gust)
+
+
+def wx_now(d, age_s):
+    """The time it is where this forecast is for: that of its reading, which moves
+    in quarter hours, plus the age of this copy. The clock here only decides
+    within the quarter hour, since it may be wrong by hours."""
+    t = d["current"]["time"] + max(0, age_s)
+    return min(max(int(time.time()), t), t + 899)
+
+
+def wx_next_sun(now, dy):
+    """(time, "rises" or "sets") of the next sun event, or None. The next one
+    chronologically, not sunrise-first: at 15:00 the useful number is tonight's
+    sunset, not tomorrow's sunrise."""
+    cand = [(ts, lbl) for lbl, key_ in (("rises", "sunrise"), ("sets", "sunset"))
+            for ts in dy.get(key_) or [] if ts and ts > now]
+    return min(cand) if cand else None
+
+
+def wx_ahead(d, now=None):
+    """The hours not over yet, starting with the one it is now (if not given, the
+    one of the reading): a copy saved a while ago has fewer. Each has the time it
+    starts, the temperature then, and the rain chance, amount and weather code
+    for the hour that follows. The service stamps those three with the END of
+    their hour (the figures at 14:00 are for 13:00 to 14:00). Read as they come,
+    the first would be the hour just over, and today's last hour would pass for
+    tomorrow's."""
+    h, t = d["hourly"], d["hourly"]["time"]
+    return [{"time": t[i - 1], "temp": h["temperature_2m"][i - 1], "chance": h["precipitation_probability"][i],
+             "amount": h["precipitation"][i], "code": h["weather_code"][i]}
+            for i in range(1, len(t)) if t[i] > (now or d["current"]["time"])]
+
+
+def wx_rain(hours):
+    """The rain outlook for these hours of wx_ahead: the likeliest one's chance
+    and time (None if no hour reported a chance), the expected total (None if no
+    amounts were reported), whether rain is worth mentioning (10%+), and whether
+    every hour reported. Hours not reported are unknown, never dry."""
+    known = [x for x in hours if x["chance"] is not None]
+    amt = [x["amount"] for x in hours if x["amount"] is not None]
+    top = max(known, key=lambda x: x["chance"]) if known else {"chance": None, "time": None}
+    return {"chance": top["chance"], "time": top["time"], "total": sum(amt) if amt else None,
+            "wet": bool(known) and top["chance"] >= 10, "all_known": len(known) == len(hours)}
+
+
+def wx_rest_of_today(d, L, now=None):
+    """(rain chance, weather code, amount) for the hours still ahead today: the
+    daily figures run midnight to midnight, so at 19:00 they report rain that
+    already fell. All None when a chance is not reported or the hours stop short
+    of midnight; the amount alone is None when an hour's was not reported."""
+    today = L(now or d["current"]["time"]).date()
+    left = [x for x in wx_ahead(d, now) if L(x["time"]).date() == today]
+    if (not left or L(d["hourly"]["time"][-1]).date() == today      # a partial day is not "the rest of today"
+            or any(x["chance"] is None for x in left)):
+        return None, None, None
+    amt = [x["amount"] for x in left]
+    return (max(x["chance"] for x in left), worst(x["code"] for x in left),     # the worst hour still to come
+            None if None in amt else sum(amt))
+
+
 def wx_show(a, P, loc, d, wire, age_s, stale):
     D, B = P["d"], P["b"]
     cols = cols_()
@@ -2739,12 +2901,12 @@ def wx_show(a, P, loc, d, wire, age_s, stale):
     if d is None:
         print(P["yel"]("  The saved forecast is incomplete. Run: lowpingnews weather -f"))
         return
-    cu, h, dy = d["current"], d["hourly"], d["daily"]
+    cu, dy = d["current"], d["daily"]
     off = d.get("utc_offset_seconds", 0)
     L = lambda t: dt.datetime.fromtimestamp(t + off, dt.timezone.utc)
     U = "\u00b0F" if a.unit == "fahrenheit" else "\u00b0C"
-    t0 = L(cu["time"])
-    icon, name = wx_label(cu.get("weather_code"), a.ascii, night=not cu.get("is_day", 1))
+    t0, now = L(cu["time"]), wx_now(d, age_s)
+    icon, name = wx_label(cu.get("weather_code"), a.ascii, night=cu["is_day"] == 0)
     place = loc.get("label") or "%.3f,%.3f" % (loc["lat"], loc["lon"])
     when_ = "%s %d %s %s" % (t0.strftime("%a"), t0.day, t0.strftime("%b"), clock(t0))
     if len(place) + 2 + len(when_) <= cols:
@@ -2785,21 +2947,13 @@ def wx_show(a, P, loc, d, wire, age_s, stale):
         for x_ in (feels, humid):
             if x_:
                 print(D("  " + x_))
-    wd = (["N", "NE", "E", "SE", "S", "SW", "W", "NW"][int((cu["wind_direction_10m"] + 22.5) % 360 // 45)]
-          if cu["wind_direction_10m"] is not None else "")
-    gust = cu["wind_gusts_10m"]
-    spd = round(cu["wind_speed_10m"]) if cu["wind_speed_10m"] is not None else None
-    gtxt = ""
-    if gust is not None and spd is not None and round(gust) > spd + 3:      # only worth saying when it is gusty
-        gtxt = P["yel"](", gusts %d" % round(gust))
-    # the next event chronologically, not sunrise-first: at 15:00 the useful
-    # number is tonight's sunset, not tomorrow's sunrise
-    cand = [(ts, lbl) for lbl, key_ in (("rises", "sunrise"), ("sets", "sunset"))
-            for ts in (dy.get(key_) or [])[:3] if ts and ts > cu["time"]]
+    wd, spd, gust = wx_wind(cu)
+    gtxt = P["yel"](", gusts %d" % gust) if gust is not None else ""
+    nxt = wx_next_sun(now, dy)
     sun = sun_short = ""
-    if cand:
-        ts, lbl = min(cand)
-        mins = int((ts - cu["time"]) / 60)
+    if nxt:
+        ts, lbl = nxt
+        mins = int((ts - now) / 60)
         word = "Sunrise" if lbl == "rises" else "Sunset"
         sun_short = D("  %s %s" % (word, clock(L(ts))))
         if mins < 180:                      # imminent: say how long is left
@@ -2815,35 +2969,34 @@ def wx_show(a, P, loc, d, wire, age_s, stale):
             if cand:
                 print(cand)
             break
-    n = min(24, len(h["time"]), max(1, cols - 4))
-    if n < 2:
-        print("\n" + D("  Hourly forecast not reported."))
+    hours = wx_ahead(d, now)[:min(24, max(1, cols - 4))]
+    n = len(hours)
+    if not n:
+        print("\n" + D("  No hours left in this forecast." if len(d["hourly"]["time"]) > 1
+                       else "  Hourly forecast not reported."))
         return wx_days(a, P, d, cols, U, L, wire, age_s, stale)
-    tp = h["temperature_2m"][:n]
-    pr = h["precipitation_probability"][:n]           # None: not reported
+    tp = [x["temp"] for x in hours]
+    pr = [x["chance"] for x in hours]                 # None: not reported
     print("\n" + D("  NEXT %dH" % n) +
           D("   %d\u2013%d%s" % (round(min(tp)), round(max(tp)), U)))
     print("  " + P["yel"](spark(tp, a.ascii)))
-    amt = [x for x in h["precipitation"][:n] if x is not None]
-    known = [i for i in range(n) if pr[i] is not None]
-    k = max(known, key=lambda i: pr[i]) if known else None
-    tot = sum(amt)
+    rain = wx_rain(hours)
     unit_p = "in" if a.unit == "fahrenheit" else "mm"
-    wet_ = k is not None and pr[k] >= 10
+    wet_ = rain["wet"]
     # probability alone does not support a decision; the amount does. Hours not
     # reported are said to be unknown - never counted as dry.
-    if k is None:
+    if rain["chance"] is None:
         note = "Rain chance not reported"
     elif wet_:
-        note = "Rain %d%% around %s" % (pr[k], clock(L(h["time"][k]), hour=True))
-        if amt:
-            note += (", %.2f %s total" % (tot, unit_p)) if tot >= 0.005 else ", a trace"
+        note = "Rain %d%% around %s" % (rain["chance"], clock(L(rain["time"]), hour=True))
+        if rain["total"] is not None:
+            note += (", %.2f %s total" % (rain["total"], unit_p)) if rain["total"] >= 0.005 else ", a trace"
     else:
-        note = "No rain expected" + ("" if len(known) == n else " in the hours reported")
+        note = "No rain expected" + ("" if rain["all_known"] else " in the hours reported")
     print("  " + P["cyn"](rainbar(pr, a.ascii)))
     ax = [" "] * n
     for i in range(0, n, 6):               # a sparkline you cannot time-index is
-        lab = clock(L(h["time"][i]), short=True)    # a picture, not a forecast
+        lab = clock(L(hours[i]["time"]), short=True)    # a picture, not a forecast
         for j, ch in enumerate(lab):
             if i + j < n:
                 ax[i + j] = ch
@@ -2858,7 +3011,7 @@ def wx_days(a, P, d, cols, U, L, wire=0, age_s=0, stale=False):
     """The 7-day table. Days come from wx_clean: each has a time and both
     temperatures; a rain chance or a weather code not reported shows as such."""
     D = P["d"]
-    cu, h, dy = d["current"], d["hourly"], d["daily"]
+    dy = d["daily"]
     if not dy["time"]:
         print("\n" + D("  Daily forecast not reported."))
         return
@@ -2891,23 +3044,16 @@ def wx_days(a, P, d, cols, U, L, wire=0, age_s=0, stale=False):
     sp = (hi_a - lo_a) or 1.0
     # today's daily max spans midnight-to-midnight, so at 19:00 it reports rain
     # that already fell. Use only the hours still ahead of us.
-    rest = None
-    today = L(cu["time"]).date()
-    ahead = [(p, c) for t, p, c in zip(
-        h["time"], h["precipitation_probability"], h["weather_code"])
-        if t >= cu["time"] and L(t).date() == today]
-    rest_code = None
-    if ahead and all(p is not None for p, _ in ahead):      # a partial day is not "the rest of today"
-        rest = max(p for p, _ in ahead)
-        rest_code = worst(c for _, c in ahead)      # the worst hour still to come
+    now, starred = wx_now(d, age_s), False
+    rest, rest_code, rest_amt = wx_rest_of_today(d, L, now)
     for i, ts in enumerate(dy["time"]):
         lo, hi = dy["temperature_2m_min"][i], dy["temperature_2m_max"][i]
         pp = dy["precipitation_probability_max"][i]          # None: not reported
         amt_d = dy["precipitation_sum"][i]
         code = dy["weather_code"][i]
         mark_ = ""
-        if i == 0 and rest is not None and (rest != pp or rest_code != code):
-            pp, mark_ = rest, "*"                   # remaining hours, not the whole day
+        if rest is not None and L(ts).date() == L(now).date() and (rest != pp or rest_code != code):
+            pp, amt_d, mark_, starred = rest, rest_amt, "*", True   # remaining hours, not the whole day
             if rest_code is not None:
                 code = rest_code
         icon_, word_ = wx_label(code, a.ascii)
@@ -2932,7 +3078,7 @@ def wx_days(a, P, d, cols, U, L, wire=0, age_s=0, stale=False):
         print(left + mid + " " + (P["cyn"] if pp is not None and pp >= 10 else D)(wet) + D(mark_))
         if two_line:
             print("      " + (icon_ + " " if icon_ else "") + D(word_))
-    if rest is not None and (rest != dy["precipitation_probability_max"][0] or rest_code != dy["weather_code"][0]):
+    if starred:
         print(D("  * today = hours remaining"))
     if age_s == -3:                    # the cache's clock is unusable: say so
         foot = ("offline, cached, age unknown" if stale else "0B, cached, age unknown")
@@ -2941,6 +3087,162 @@ def wx_days(a, P, d, cols, U, L, wire=0, age_s=0, stale=False):
                 else spent() if NETSTAT["est"]
                 else "0B, cached" if age_s < 60 else "0B, cached %s" % ago(age_s))
     print(D("\n  " + foot))
+
+
+# ---------------------------------------------------------------- --json
+# For other programs (a voice assistant reading the weather aloud, say): the
+# same items, forecast and warnings the screen shows, chosen by the same rules,
+# as one line of JSON on stdout. Text in it has been through the same cleaning
+# as the screen's. A reading not reported is null - never 0, which would read as
+# calm, dry or clear - and alerts that could not be checked are null with
+# "unknown", never an empty list, which would read as all-clear. "v" changes
+# only if a field changes meaning; fields may be added.
+JSON_V = 1
+
+
+def print_json(doc):
+    sys.stdout.write(json.dumps(doc, ensure_ascii=True, separators=(",", ":")) + "\n")
+
+
+def _iso(ts, off=0):
+    """Epoch seconds -> ISO 8601 at a UTC offset (seconds); None for no time."""
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)) or ts <= 0:
+        return None
+    try:
+        return dt.datetime.fromtimestamp(ts, dt.timezone(dt.timedelta(seconds=int(off)))).isoformat()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def place_json(loc):
+    """Which spot, and how it was set - never left implicit, as on screen."""
+    via = clean(str(loc.get("via") or "device"), 20) or "device"
+    out = {"label": clean(loc.get("label") or "", 60) or None,
+           "lat": loc["lat"], "lon": loc["lon"], "via": via, "city_level": via == "ip"}
+    if via not in ("pinned", "place"):
+        age_ = age_secs(loc.get("t"))
+        out["fix_age_s"] = age_ if age_ >= 0 else None
+    return out
+
+
+def wx_json(a, loc, d, age_s, stale):
+    """The forecast as data: the values wx_show prints, by the same rules."""
+    doc = {"v": JSON_V, "app": VERSION, "kind": "weather", "place": place_json(loc)}
+    d = wx_clean(d)
+    if d is None:
+        doc["error"] = "the saved forecast is incomplete: run lowpingnews weather -f"
+        return doc
+    cu, dy = d["current"], d["daily"]
+    off = d.get("utc_offset_seconds", 0)
+    L = lambda t: dt.datetime.fromtimestamp(t + off, dt.timezone.utc)
+    rnd = lambda v: None if v is None else round(v)
+    amount = lambda v: None if v is None else round(v, 3)     # a trace stays a trace, not 0
+    word = lambda code, night=False: None if code is None else wx_label(code, True, night=night)[1]
+    f = a.unit == "fahrenheit"
+    wd, spd, gust = wx_wind(cu)
+    doc.update(units={"temperature": "F" if f else "C", "wind": "mph" if f else "km/h",
+                      "rain": "in" if f else "mm"},
+               age_s=age_s if age_s >= 0 else None, offline=bool(stale))
+    doc["now"] = {"time": _iso(cu["time"], off), "temperature": round(cu["temperature_2m"]),
+                  "feels_like": rnd(cu["apparent_temperature"]),
+                  "humidity": rnd(cu["relative_humidity_2m"]),
+                  "condition": word(cu["weather_code"], cu["is_day"] == 0), "code": cu["weather_code"],
+                  "daylight": None if cu["is_day"] is None else bool(cu["is_day"]),
+                  "wind": {"from": wd or None, "speed": spd, "gusts": gust}}
+    now = wx_now(d, age_s)
+    nxt = wx_next_sun(now, dy)
+    doc["sun"] = None if not nxt else {"event": "sunrise" if nxt[1] == "rises" else "sunset",
+                                       "time": _iso(nxt[0], off), "in_s": int(nxt[0] - now)}
+    hours = wx_ahead(d, now)[:24]
+    doc["hours"] = [{"time": _iso(x["time"], off), "temperature": round(x["temp"]),
+                     "rain_chance": rnd(x["chance"]), "rain": amount(x["amount"]),
+                     "condition": word(x["code"])} for x in hours]
+    doc["next"] = None
+    if hours:
+        rain, tp = wx_rain(hours), [x["temp"] for x in hours]
+        doc["next"] = {"hours": len(hours), "low": round(min(tp)), "high": round(max(tp)), "rain": {
+            # expected: null when no hour reported a chance (unknown is not dry)
+            "expected": rain["wet"] if rain["chance"] is not None else None,
+            "chance": rain["chance"], "around": _iso(rain["time"], off),
+            "total": amount(rain["total"]), "every_hour_reported": rain["all_known"]}}
+    rest, rest_code, rest_amt = wx_rest_of_today(d, L, now)
+    doc["days"] = []
+    for i, ts in enumerate(dy["time"]):
+        pp, code, ahead = dy["precipitation_probability_max"][i], dy["weather_code"][i], False
+        amt = dy["precipitation_sum"][i]
+        if rest is not None and L(ts).date() == L(now).date() and (rest != pp or rest_code != code):
+            pp, amt, ahead = rest, rest_amt, True        # the hours still ahead, as on screen
+            if rest_code is not None:
+                code = rest_code
+        doc["days"].append({"date": L(ts).date().isoformat(), "condition": word(code), "code": code,
+                            "low": round(dy["temperature_2m_min"][i]),
+                            "high": round(dy["temperature_2m_max"][i]),
+                            "rain_chance": pp, "rain_total": amount(amt),
+                            "rest_of_today_only": ahead,
+                            "sunrise": _iso(dy["sunrise"][i], off), "sunset": _iso(dy["sunset"][i], off)})
+    # warnings the radio found here within the hour, as weather's banner shows
+    # them; null when the radio has not checked here that recently (unknown).
+    doc["radio_alerts"] = None if nws_recent(loc) is None else [
+        {"event": p_.get("event") or "Alert", "severity": p_.get("severity") or None,
+         "until": _iso(when(p_.get("ends") or p_.get("expires") or ""))} for p_ in radio_banner(loc)]
+    return doc
+
+
+def radio_json(loc, r):
+    """The radio as data: the same spot, the same alerts (real, live, most
+    severe first; tests, drills and expired ones never) and the same exit
+    status as radio_show: 0 checked, 1 no coverage, 2 alerts unknown."""
+    pt = r.get("point") or {}
+    errs = r.get("err") or {}
+    al = r.get("alerts")
+    live, gone = nws_alerts_live((al or {}).get("list") or [])
+    doc = {"v": JSON_V, "app": VERSION, "kind": "radio", "place": place_json(loc),
+           "office": pt.get("office") or None, "zone": pt.get("zone") or None,
+           "near": pt.get("place") or None}
+    if r.get("uncovered") and not pt and not live:
+        doc.update(coverage=False, error=errs["point"], alerts=None, alerts_status="unknown",
+                   forecast=None)
+        return doc, 1
+    now_ = nws_current(r)
+    # false only when weather.gov says so. A list, even an empty one, means it is
+    # covered: asked for alerts outside its area, it answers 400 "out of bounds"
+    doc["coverage"] = True if pt or now_ or live else None
+    told = [{"event": p_.get("event") or "Alert", "severity": p_.get("severity") or None,
+             "urgency": p_.get("urgency") or None, "certainty": p_.get("certainty") or None,
+             "headline": p_.get("headline") or None, "area": p_.get("areaDesc") or None,
+             "onset": _iso(when(p_.get("onset") or "")),
+             "until": _iso(when(p_.get("ends") or p_.get("expires") or "")),
+             "description": p_.get("description") or None,
+             "instruction": p_.get("instruction") or None} for p_ in live]
+    age_ = age_secs((al or {}).get("t"))
+    if now_:
+        rc_ = 0
+        doc.update(alerts_status="checked", alerts_age_s=age_, expired_hidden=gone, alerts=told)
+    else:
+        rc_ = 2                                     # could not check: never an all-clear
+        doc.update(alerts=None, alerts_status="unknown", alerts_error=errs.get("alerts", "offline"))
+        if al is not None:                          # what the last check found, apart from "now"
+            doc["alerts_last_known"] = {"age_s": age_ if age_ >= 0 else None, "expired_hidden": gone,
+                                        "alerts": told}
+    fc = r.get("fc")
+    if not fc:
+        doc.update(forecast=None, forecast_error=errs.get("fc", errs.get("point", "offline")))
+    else:
+        age_f = age_secs(fc.get("t"))
+        doc["forecast"] = {"age_s": age_f if age_f >= 0 else None,
+                           "may_be_out_of_date": bool("fc" in errs or age_f >= NWS_FC_TTL * 3),
+                           "periods": [{"name": p_.get("name") or None, "temperature": p_.get("temp"),
+                                        "unit": p_.get("unit") or None, "short": p_.get("short") or None,
+                                        "text": p_.get("text") or None, "daytime": bool(p_.get("day", True))}
+                                       for p_ in fc.get("periods") or []]}
+    mar = r.get("marine")
+    if mar:
+        age_m = age_secs(mar.get("t"))
+        doc["marine"] = {"zone": mar.get("zone"), "age_s": age_m if age_m >= 0 else None,
+                         "text": mar.get("text") or None}
+    elif "marine" in errs:
+        doc.update(marine=None, marine_error=errs["marine"])
+    return doc, rc_
 
 
 # Hacker News via Algolia returns highlighting metadata, tags and more that the
@@ -4162,7 +4464,7 @@ BOOLF = {"--full": "full", "--plain": "plain", "--tui": "tui", "-f": "fresh", "-
          "--light": "light", "--cost": "cost", "-t": "titles", "--titles": "titles",
          "-u": "unread", "--unread": "unread", "--ascii": "ascii",
          "--check": "check", "-l": "list", "--list": "list",
-         "--mark-all": "mark_all"}
+         "--mark-all": "mark_all", "--json": "json", "--no-pin": "nopin"}
 VALF = {"--marine": ("marine", str), "-p": ("place", str), "--place": ("place", str),
         "-c": ("coords", str), "--coords": ("coords", str),
         "--label": ("label", str), "-n": ("n", int), "-s": ("only", str), "--only": ("only", str),
@@ -4170,14 +4472,14 @@ VALF = {"--marine": ("marine", str), "-p": ("place", str), "--place": ("place", 
         "--read": ("read", int), "-S": ("star", int), "--star": ("star", int),
         "-q": ("query", str), "--query": ("query", str),
         "-d": ("download", str), "--download": ("download", str),
-        "--budget": ("budget", int)}
+        "--budget": ("budget", int), "--ip-of": ("ip_of", str)}
 DEFAULTS_NS = {"full": False, "marine": None, "n_by_count": False, "count": None, "plain": False, "tui": False, "place": None, "iploc": False, "gps": False, "stream": False, "coords": None, "label": None, "celsius": False,
                "offline": False, "light": False, "cost": False,
                "cat": None, "check": False, "fresh": False, "n": 5, "only": None,
                "titles": False, "open": None, "read": None, "star": None,
                "unread": False, "query": None, "download": None, "budget": None,
                "mark_all": False, "update": None, "list": False, "ascii": False,
-               "color": True}
+               "color": True, "json": False, "nopin": False, "ip_of": None}
 
 
 def fastparse(argv):
@@ -4273,6 +4575,13 @@ def main():
                    help="take a fresh device location fix")
     p.add_argument("--ip", dest="iploc", action="store_true",
                    help="locate by IP address (city-level, tells a third party)")
+    p.add_argument("--ip-of", dest="ip_of", metavar="ADDRESS",
+                   help="locate by this public IP address instead of ours, e.g. a device "
+                        "that reaches you from elsewhere (city-level, tells a third party)")
+    p.add_argument("--no-pin", dest="nopin", action="store_true",
+                   help="use -c, -p, -g, --ip or --ip-of for this run only: nothing is remembered")
+    p.add_argument("--json", action="store_true",
+                   help="a news list, weather or radio as JSON, for other programs")
     p.add_argument("--tui", action="store_true",
                    help="interactive reader (the default in a terminal)")
     p.add_argument("--plain", action="store_true",
@@ -6026,9 +6335,18 @@ def run(a):
     locs = [n for n, v in (("-p", getattr(a, "place", None)),
                            ("-c", getattr(a, "coords", None)),
                            ("-g", getattr(a, "gps", False)),
-                           ("--ip", getattr(a, "iploc", False))) if v]
+                           ("--ip", getattr(a, "iploc", False)),
+                           ("--ip-of", getattr(a, "ip_of", None))) if v not in (None, False)]
     if len(locs) > 1:                      # silently preferring one is a guess
         sys.exit("news: pick one location source, not %s" % " and ".join(locs))
+    if getattr(a, "json", False):
+        cat_ = (a.cat or "").lower()
+        acts_ = [x for x in (a.open, a.read, a.star) if x is not None]
+        if (getattr(a, "tui", False) or a.update is not None or a.list or acts_ or a.download
+                or a.mark_all or a.check or a.cost or a.stream or cat_ in ("tide", "tides", "signal")):
+            sys.stderr.write("news: --json is for a news list, weather and radio\n")
+            raise SystemExit(2)
+        a.plain, a.color = True, False     # never the interactive reader, never colour codes
     P = pal(a.color)
     D, C = P["d"], P["cyn"]
 
@@ -6105,9 +6423,14 @@ def run(a):
                 sys.exit("news: a marine zone looks like ANZ335 (see weather.gov/marine)")
             else:
                 rc["marine"] = mz
-            jwrite(RADIOCF, rc)
+            if not getattr(a, "nopin", False):
+                jwrite(RADIOCF, rc)
         loc = wx_locate(a)
-        r = nws_fetch(loc, a.fresh, rc.get("marine"))
+        r = nws_fetch(loc, a.fresh, rc.get("marine"), keep=not getattr(a, "nopin", False))
+        if getattr(a, "json", False):
+            doc, code_ = radio_json(loc, r)
+            print_json(doc)
+            raise SystemExit(code_)
         raise SystemExit(radio_show(a, P, loc, r))
 
     if (a.cat or "").lower() in ("tide", "tides"):
@@ -6115,15 +6438,20 @@ def run(a):
 
     if (a.cat or "").lower() == "weather":
         loc = wx_locate(a)
-        d, wire, age_s, stale = wx_fetch(loc, a.unit, a.fresh)
+        d, wire, age_s, stale = wx_fetch(loc, a.unit, a.fresh, keep=not getattr(a, "nopin", False))
+        if getattr(a, "json", False):
+            doc = wx_json(a, loc, d, age_s, stale)
+            print_json(doc)
+            raise SystemExit(1 if doc.get("error") else 0)
         wx_show(a, P, loc, d, wire, age_s, stale)
         return
 
     # location and radio flags mean nothing to the reader. Ignoring them
     # silently let `lowpingnews -p PLACE` look like it had moved the radio.
     misplaced = [f for f, k in (("-p", "place"), ("-c", "coords"), ("--label", "label"),
-                                ("-g", "gps"), ("--ip", "iploc"), ("--marine", "marine"),
-                                ("--full", "full")) if getattr(a, k, None)]
+                                ("-g", "gps"), ("--ip", "iploc"), ("--ip-of", "ip_of"),
+                                ("--no-pin", "nopin"), ("--marine", "marine"),
+                                ("--full", "full")) if getattr(a, k, None) not in (None, False)]
     if misplaced:
         sys.stderr.write("news: %s %s for weather and radio, not the news list. Try:\n"
                          "  lowpingnews weather %s ...\n  lowpingnews radio %s ...\n"
@@ -6152,8 +6480,11 @@ def run(a):
             skipped = len(srcs) - len(keep_)
             srcs = keep_
             if skipped:
-                print(D("  --light: skipped %d heavy feed%s"
-                        % (skipped, "" if skipped == 1 else "s")))
+                said = "  --light: skipped %d heavy feed%s" % (skipped, "" if skipped == 1 else "s")
+                if getattr(a, "json", False):      # stdout is one line of JSON, nothing else
+                    sys.stderr.write(said + "\n")
+                else:
+                    print(D(said))
     if a.cost:
         print(P["hdr"]("COST") + D("  estimate from last known sizes, nothing fetched"))
         tot, unknown = 0, 0
@@ -6311,21 +6642,25 @@ def run(a):
     show(a, rows, rd, (a.cat or "top").lower() if not a.only else a.only, foot)
 
 
+def item_age(it):
+    """Seconds since an item was published; -1 when that is unknown (no date,
+    or dated well ahead: a bad clock). Minor skew reads as now."""
+    d0 = it.get("d") or 0
+    if not d0:
+        return -1                      # no date at all: distinct from any offset
+    secs = int(time.time()) - d0
+    if -3600 <= secs < 0:              # minor clock skew reads as now
+        return 0
+    return -1 if secs < 0 else secs    # dated well ahead: the date is not usable
+
+
 def render_row(a, P, i, src, it, rd, cols, wrap):
     """One item, exactly as the batch view draws it. Shared so the streaming
     path and the sorted path can never render differently."""
     import textwrap
     D, B = P["d"], P["b"]
     bul = bul_(a)
-    d0 = it.get("d") or 0
-    if not d0:
-        secs = -1                      # no date at all: distinct from any offset
-    else:
-        secs = int(time.time()) - d0
-        if -3600 <= secs < 0:          # minor clock skew reads as now
-            secs = 0
-        elif secs < 0:                 # dated well ahead: the date is not usable
-            secs = -1
+    secs = item_age(it)
     stamp = age(secs) if secs >= 0 else "?"
     k = key(it["ti"])
     unread = k not in rd
@@ -6357,7 +6692,33 @@ def render_row(a, P, i, src, it, rd, cols, wrap):
     print()
 
 
+def show_json(a, rows, rd, tag, foot):
+    """The list as data: the same items, in the same order and with the same
+    numbers as the screen, so `-r N` reads the one a program picked."""
+    if a.unread:
+        rows = [r for r in rows if key(r[1]["ti"]) not in rd]
+    keep, items = [], []
+    for i, (src, it) in enumerate(rows, 1):
+        r = dict(it)
+        r["src"] = src
+        keep.append(r)
+        secs, k = item_age(it), key(it["ti"])
+        items.append({"n": i, "source": clean(src, 60), "title": clean(it.get("ti"), 300),
+                      "summary": None if a.titles else (preview(clean(it.get("s"), 2000), 400) or None),
+                      "link": safe_url(it.get("u") or "") or None,
+                      "published": _iso(it.get("d")) if secs >= 0 else None,
+                      "age_s": secs if secs >= 0 else None,
+                      "unread": k not in rd, "text_saved": bool(it.get("c") or have(k))})
+    if keep:                           # nothing found: the list you last printed stays, as on screen
+        jwrite(LAST, keep)
+    print_json({"v": JSON_V, "app": VERSION, "kind": "news", "list": clean(tag, 60),
+                "t": int(time.time()), "items": items,
+                "note": clean(_plain(foot), 400).lstrip(" \u00b7*-") or None})
+
+
 def show(a, rows, rd, tag, foot):
+    if getattr(a, "json", False):
+        return show_json(a, rows, rd, tag, foot)
     import textwrap
     P = pal(a.color)
     D = P["d"]
