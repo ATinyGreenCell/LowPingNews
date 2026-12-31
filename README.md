@@ -342,6 +342,14 @@ One gzipped Open-Meteo call, cached 30 minutes, about 660 bytes. Today's rain
 figure and icon cover only the hours still ahead — the API's daily values run
 midnight to midnight and would otherwise report rain that already fell.
 
+The graph starts with the hour it is now, and each bar is for the hour that
+begins at its time. The API stamps rain with the end of its hour, so read as it
+comes, the first bar would be rain that is over.
+
+Offline, the last forecast is shown with its age: the hours still ahead in it,
+and only for the area it was for (about 25 km). For anywhere else it says so, and
+how to see the saved one.
+
 By default the location **follows the device**: if the stored fix is over 30
 minutes old it is quietly refreshed using the network provider, which is instant
 and works indoors. If no fix is available the last known location is used
@@ -380,7 +388,8 @@ place it - and it tells the service that address, like `--ip`.
 
 `--no-pin` makes `-c`, `-p`, `--ip`, `--ip-of` or `-g` count for this run only:
 nothing is remembered, so another program can ask about anywhere without moving
-the spot you pinned.
+the spot you pinned. The forecast and warnings it fetches for another spot are
+saved apart from yours, so yours are still there offline.
 
 On Android it needs the `termux-api` package **and** the matching Termux:API app. The two
 Termux distributions are signed differently, so the companion must come from the
@@ -614,18 +623,26 @@ It works for a news list (any category, `-q` and `saved`), `weather` and
   read offline. The numbers are the screen's: `-r N` reads the one a program
   picked.
 - **Weather** has `now`, `sun`, `next` (the next 24 hours, with the rain
-  outlook: chance, when, the expected total), `hours` and `days`. A reading not
+  outlook: chance, when, the expected total), `hours` and `days`. `hours` starts
+  with the hour it is now (an older saved forecast has fewer left), and each
+  one's rain and sky are for the hour that begins at its `time`. A reading not
   reported is `null`, never 0: no humidity is not 0%, no wind is not calm, and
-  `next.rain.expected` is null when no hour reported a chance. The first day
-  says `rest_of_today_only` when its rain and sky cover only the hours ahead, as
-  the screen's `*` does. `radio_alerts` lists warnings the radio found here in
-  the last hour, and is `null` when it has not checked - not an empty list.
-- **Radio** has `alerts_status`: `checked`, or `unknown` with `alerts: null`
-  when weather.gov could not be reached - never an empty list, which would read
-  as all-clear - then the forecast periods, and the same exit status as the
-  screen: 0 checked, 1 no NOAA coverage, 2 alerts unknown.
+  `next.rain.expected` is null when no hour reported a chance. Today says
+  `rest_of_today_only` when its rain chance, amount and sky cover only the hours
+  ahead, as the screen's `*` does. `radio_alerts` lists warnings the radio found
+  here in the last hour, and is `null` when it has not checked - not an empty
+  list.
+- **Radio** has `alerts_status`: `checked` (in the last ten minutes, with
+  `alerts_age_s`), or `unknown` with `alerts: null` when weather.gov could not be
+  asked - never an empty list, which would read as all-clear. What the last check
+  found is then in `alerts_last_known`, with its age. `coverage` is false only
+  when weather.gov says it does not serve the spot, and null when it did not
+  answer. Then the forecast periods, and the same exit status as the screen: 0
+  checked, 1 no NOAA coverage, 2 alerts unknown.
 - Every document says which spot it used and how it was set (`place.via`,
-  `city_level` for a network address), and how old the data is.
+  `city_level` for a network address), and how old the data is. With nothing to
+  answer (no forecast for the spot, an address that cannot be placed) it prints
+  no JSON, says why on stderr and exits non-zero.
 
 `"v"` changes only if a field changes meaning; new fields may appear.
 
@@ -683,10 +700,12 @@ uses the same location as `weather` (`-c`, `-p`, `--label`). United States only.
   repeat inside that window costs nothing. A typical check is a few KB.
 - If weather.gov cannot be reached it says **ALERTS UNKNOWN** — never "no
   alerts". A cached copy is shown with its age, warnings that have since
-  ended are hidden and counted, and tests and drills are never shown.
+  ended are hidden and counted, and tests and drills are never shown. A lookup
+  that failed is not "no coverage", and never hides a warning that did arrive.
 - `--marine ANZ335` adds the coastal marine forecast for a zone (find yours at
   weather.gov/marine); it is remembered until `--marine off`.
-- Exit status: 0 checked, 1 no NOAA coverage here, 2 alerts could not be checked.
+- Exit status: 0 checked, 1 no NOAA coverage here, 2 alerts could not be checked
+  (also when an older copy is shown).
 - `weather` shows a one-line banner when the radio found warnings within the
   last hour, at no extra cost.
 
