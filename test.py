@@ -4214,6 +4214,67 @@ def t_json_weather_keeps_unreported_readings_unknown(env, srv):
 
 
 @test
+def t_weather_today_is_only_what_is_left_of_it(env, srv):
+    """An hour's figures are for the 60 minutes before its time: at 2 PM the
+    hour stamped 2 PM is over, and the one stamped midnight is still today's.
+    30 December 2026 in Huntington NY, as the service gave it: snow from 3 to 8
+    AM, clear from then on, and "heavy snow, 91%" as the figure for the day."""
+    m = load()
+    d0, off = 1798606800, -18000                            # that day's midnight there
+    snow = [3, 3, 3, 3, 73, 73, 75, 73, 71, 1, 1, 1] + [0] * 60
+    odds = [4, 5, 11, 27, 58, 88, 91, 51, 9, 1] + [0] * 62
+    asks = int(re.search(r"&forecast_hours=(\d+)", io.open(NEWS, encoding="utf-8").read()).group(1))
+
+    def reply(q, codes=snow, chances=odds):                 # what comes back at minute q of that day
+        k = range(q // 60, q // 60 + asks)
+        return {"utc_offset_seconds": off,
+                "current": {"time": d0 + q * 60, "temperature_2m": 40, "weather_code": 0, "is_day": 1},
+                "hourly": {"time": [d0 + i * 3600 for i in k], "temperature_2m": [35] * asks,
+                           "precipitation": [0] * asks, "weather_code": [codes[i] for i in k],
+                           "precipitation_probability": [chances[i] for i in k]},
+                "daily": {"time": [d0 + i * 86400 for i in range(7)], "weather_code": [75, 3, 3, 71, 0, 0, 0],
+                          "temperature_2m_max": [42] * 7, "temperature_2m_min": [33] * 7,
+                          "precipitation_probability_max": [91, 0, 1, 49, 10, 6, 11],
+                          "precipitation_sum": [.1] + [0] * 6,
+                          "sunrise": [d0 + 26000 + i * 86400 for i in range(7)],
+                          "sunset": [d0 + 59000 + i * 86400 for i in range(7)]}}
+
+    at = lambda t: m.dt.datetime.fromtimestamp(t + off, m.dt.timezone.utc)
+    left = lambda *a: m.wx_rest_of_today(m.wx_clean(reply(*a)), at)
+    for q in range(0, 1440, 15):                            # the service's "now" moves in quarter hours
+        ahead = [k for k in range(25) if k * 60 > q]
+        assert left(q) == (max(odds[k] for k in ahead), m.worst(snow[k] for k in ahead)), \
+            "%02d:%02d says %s" % (q // 60, q % 60, left(q))
+    assert left(5 * 60 + 30) == (91, 75), "falling now: it stays"
+    assert left(8 * 60) == (1, 1), "over at 8 AM: gone at 8 AM"
+    # the last hour of today counts until midnight, the first of tomorrow never
+    codes, chances = [0] * 72, [0] * 72
+    codes[24], chances[24], codes[25], chances[25] = 73, 60, 75, 90
+    for q in (0, 45, 720, 1380, 1425):
+        assert left(q, codes, chances) == (60, 73), "%02d:%02d says %s" % (q // 60, q % 60, left(q, codes, chances))
+    chances[24] = None
+    assert left(1425, codes, chances) == (None, None), "a chance not reported is never guessed"
+    # the screen and --json say so too, late in the evening
+    tmp = tempfile.mkdtemp()
+    try:
+        srv.json("/fc", reply(23 * 60 + 15))
+        b = _wx_binary(srv, tmp)
+        doc, err, rc = _json_run(b, env, "weather", "--json", "-c", "40.9,-73.4", "--no-pin")
+        assert rc == 0, err
+        day = doc["days"][0]
+        assert (day["condition"], day["rain_chance"], day["rest_of_today_only"]) == ("Clear", 0, True), day
+        assert len(doc["hours"]) == 24, "the outlook is still 24 hours"
+        p = subprocess.run([b, "weather", "-c", "40.9,-73.4", "--no-pin"], stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, env=env)
+        out = re.sub(r"\x1b\[[0-9;]*m", "", p.stdout.decode("utf-8", "replace"))
+        row = [l for l in out.split("\n") if l.startswith("  Wed")]
+        assert row and "Clear" in row[0] and "0%*" in row[0] and "Heavy Snow" not in out, out
+        assert "NEXT 24H" in out, out
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+@test
 def t_json_radio_orders_alerts_and_hides_drills(env, srv):
     b, tmp = _nws_env(srv)
     try:

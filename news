@@ -2680,7 +2680,7 @@ def wx_fetch(loc, unit, fresh):
          "&hourly=temperature_2m,precipitation_probability,precipitation,weather_code"
          "&daily=weather_code,temperature_2m_max,temperature_2m_min,"
          "precipitation_probability_max,precipitation_sum,sunrise,sunset"
-         "&forecast_hours=24&forecast_days=7"
+         "&forecast_hours=25&forecast_days=7"    # 25: at 00:20, today's last hour is the 25th
          "&timeformat=unixtime&timezone=auto&temperature_unit=%s&wind_speed_unit=%s"
          "&precipitation_unit=%s&cell_selection=land"
          % (loc["lat"], loc["lon"], unit,
@@ -2811,12 +2811,14 @@ def wx_rain(h, n):
 def wx_rest_of_today(d, L):
     """(chance, weather code) for the hours still ahead today, or (None, None)
     when any of them is not reported: today's daily figures run midnight to
-    midnight, so at 19:00 they report rain that already fell."""
+    midnight, so at 19:00 they report rain that already fell. An hour's figures
+    are for the 60 minutes before its time: at 14:00 the hour stamped 14:00 is
+    over, and the one stamped midnight is still today's."""
     cu, h = d["current"], d["hourly"]
     today = L(cu["time"]).date()
     ahead = [(p, c) for t, p, c in zip(
         h["time"], h["precipitation_probability"], h["weather_code"])
-        if t >= cu["time"] and L(t).date() == today]
+        if t > cu["time"] and L(t - 1).date() == today]
     if ahead and all(p is not None for p, _ in ahead):      # a partial day is not "the rest of today"
         return max(p for p, _ in ahead), worst(c for _, c in ahead)   # the worst hour still to come
     return None, None
