@@ -536,5 +536,26 @@ test("today's row: nothing a reply could hold makes it throw", () => {
     if (r) assert.ok(Number.isInteger(r.day) && isFinite(r.code) && (r.rain === null || isFinite(r.rain)), JSON.stringify(r));
   }
 });
+test("the rain bars start with the hour it is now, each over its own hour", () => {
+  const f = (h, m = 0) => ({ ...asked(hm(h, m)), temperature_2m: Array.from({ length: 25 }, (_, i) => h + i) });
+  const at = (h, m) => C.nextHours(f(h, m), hm(h, m));
+  // 5:30 AM: snow until 8. The first bar is 5 to 6 AM, which the service stamps 6 AM (91%)
+  let n = at(5, 30);
+  assert.deepEqual([n.time[0], n.rain.slice(0, 4), n.temp[0]], [hm(5), [91, 51, 9, 1], 5]);
+  assert.ok(n.time.length === 24 && n.rain.length === 24 && n.temp.length === 24);
+  // 8:00 AM: it is over, and no bar says otherwise
+  assert.ok(Math.max(...at(8, 0).rain) < 10, "the hour just over is not the next one");
+  assert.equal(at(7, 59).rain[0], 9);
+  // saved at 1:50 PM and looked at an hour later: the hour that has passed is gone
+  n = C.nextHours(f(13, 50), hm(14, 55));
+  assert.deepEqual([n.time[0], n.time.length, n.rain.length], [hm(14), 23, 23]);
+  // saved yesterday at 1 PM: four hours left at 9 this morning, and none by tonight
+  n = C.nextHours(f(13), hm(24 + 9));
+  assert.deepEqual([n.time[0], n.time.length, n.rain.length, n.temp.length], [hm(24 + 9), 4, 4, 4]);
+  for (const late of [hm(24 + 13), hm(24 + 20)]) assert.deepEqual(C.nextHours(f(13), late), { time: [], rain: [], temp: [] });
+  assert.deepEqual(C.nextHours({ ...f(9), precipitation_probability: undefined }, hm(9)).rain, Array(24).fill(null), "not reported, never dry");
+  for (const junk of [null, 5, "x", {}, { time: [] }, { time: [hm(1)] }, { time: "x", precipitation_probability: {} }])
+    assert.deepEqual(C.nextHours(junk, hm(9)), { time: [], rain: [], temp: [] }, JSON.stringify(junk));
+});
 console.log("web core tests\n  " + ran + " run, " + failed + " failed");
 process.exit(failed ? 1 : 0);

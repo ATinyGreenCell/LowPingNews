@@ -1,7 +1,7 @@
 // LowPingNews web: logic with no browser in it, so it can be tested in Node.
 // Everything downloaded is untrusted: parsed strictly, bounded, never HTML.
 
-export const APP_VERSION = "10.0";
+export const APP_VERSION = "10.1";
 export const SHOW = 10;          // stories shown at first
 export const MORE = 10;          // ...and added per "more"
 
@@ -339,6 +339,22 @@ const SEVERITY: Record<number, number> = {
 };
 const severity = (c: number): number => SEVERITY[c] ?? Math.floor(c / 10);
 
+const nums = (x: unknown): (number | null)[] =>
+  (Array.isArray(x) ? x.map((v) => (typeof v === "number" && isFinite(v) ? v : null)) : []);
+
+/** The next hours, each by the time it STARTS, beginning with the one it is now.
+ *  The service stamps a rain chance with the end of its hour (the one at 2 PM is
+ *  for 1 to 2 PM) and a temperature with its own time. Read as they come, the
+ *  first bar would be the hour just over, and every bar would stand an hour late.
+ *  A forecast saved a while ago has fewer hours left, or none. */
+export function nextHours(hourly: unknown, t: number, count = 24): { time: (number | null)[]; rain: (number | null)[]; temp: (number | null)[] } {
+  const h = (hourly && typeof hourly === "object" ? hourly : {}) as Record<string, unknown>;
+  const times = nums(h.time), chances = nums(h.precipitation_probability), temps = nums(h.temperature_2m);
+  const at = times.findIndex((x) => x !== null && x > t), from = at < 0 ? times.length : Math.max(1, at);
+  const time = times.slice(from - 1, Math.min(times.length - 1, from - 1 + count));
+  return { time, rain: time.map((_, i) => chances[from + i] ?? null), temp: time.map((_, i) => temps[from - 1 + i] ?? null) };
+}
+
 /** What is left of today. The service's figures for a day run midnight to
  *  midnight, so snow that fell at 5 AM would call the day "Heavy Snow, 90%"
  *  until midnight. Gives today's place in the list of days, the worst condition
@@ -348,8 +364,6 @@ const severity = (c: number): number => SEVERITY[c] ?? Math.floor(c / 10);
  *  An hour's figures are for the 60 minutes BEFORE its time: the one stamped
  *  2 PM is over at 2 PM, and the one stamped midnight is still today's. */
 export function restOfDay(days: unknown, hourly: unknown, t: number): { day: number; code: number; rain: number | null } | null {
-  const nums = (x: unknown): (number | null)[] =>
-    (Array.isArray(x) ? x.map((v) => (typeof v === "number" && isFinite(v) ? v : null)) : []);
   const h = (hourly && typeof hourly === "object" ? hourly : {}) as Record<string, unknown>;
   const starts = nums(days), times = nums(h.time), codes = nums(h.weather_code), rains = nums(h.precipitation_probability);
   let day = -1;

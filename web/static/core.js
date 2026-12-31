@@ -1,4 +1,4 @@
-export const APP_VERSION = "10.0";
+export const APP_VERSION = "10.1";
 export const SHOW = 10;
 export const MORE = 10;
 const ANSI = /(?:\x1b\[|\x9b)[0-?]*[ -\/]*[@-~]|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]{0,2000}(?:\x07|\x1b\\|\x9c)?|\x1b[@-Z\\\-_]/g;
@@ -314,9 +314,16 @@ const SEVERITY = {
     80: 7, 81: 9, 82: 11, 85: 9, 86: 11, 95: 13, 96: 14, 99: 14,
 };
 const severity = (c) => { var _a; return (_a = SEVERITY[c]) !== null && _a !== void 0 ? _a : Math.floor(c / 10); };
+const nums = (x) => (Array.isArray(x) ? x.map((v) => (typeof v === "number" && isFinite(v) ? v : null)) : []);
+export function nextHours(hourly, t, count = 24) {
+    const h = (hourly && typeof hourly === "object" ? hourly : {});
+    const times = nums(h.time), chances = nums(h.precipitation_probability), temps = nums(h.temperature_2m);
+    const at = times.findIndex((x) => x !== null && x > t), from = at < 0 ? times.length : Math.max(1, at);
+    const time = times.slice(from - 1, Math.min(times.length - 1, from - 1 + count));
+    return { time, rain: time.map((_, i) => { var _a; return (_a = chances[from + i]) !== null && _a !== void 0 ? _a : null; }), temp: time.map((_, i) => { var _a; return (_a = temps[from - 1 + i]) !== null && _a !== void 0 ? _a : null; }) };
+}
 export function restOfDay(days, hourly, t) {
     var _a, _b, _c;
-    const nums = (x) => (Array.isArray(x) ? x.map((v) => (typeof v === "number" && isFinite(v) ? v : null)) : []);
     const h = (hourly && typeof hourly === "object" ? hourly : {});
     const starts = nums(days), times = nums(h.time), codes = nums(h.weather_code), rains = nums(h.precipitation_probability);
     let day = -1;

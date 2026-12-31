@@ -1,4 +1,4 @@
-import { APP_VERSION, SHOW, Arrival, takeLines, backoff, covers, tabName, isHeadline, parseDigest, parseArticle, staleness, ago, adoptWindow, moreWindow, clock, wmo, restOfDay, placeParts, placeFits, liveAlerts, preprintId, abstractFile, parseAbstractDoc, newerVersion, paperId, moon, tileKey, tideLevel, parseTile, parsePredictions, parseCurrents, flowAt, compass, nearWindow, round5, HOLD_FT, parseWhy, whyText } from "./core.js";
+import { APP_VERSION, SHOW, Arrival, takeLines, backoff, covers, tabName, isHeadline, parseDigest, parseArticle, staleness, ago, adoptWindow, moreWindow, clock, wmo, nextHours, restOfDay, placeParts, placeFits, liveAlerts, preprintId, abstractFile, parseAbstractDoc, newerVersion, paperId, moon, tileKey, tideLevel, parseTile, parsePredictions, parseCurrents, flowAt, compass, nearWindow, round5, HOLD_FT, parseWhy, whyText } from "./core.js";
 function el(tag, cls, ...kids) {
     const e = document.createElement(tag);
     if (cls)
@@ -1286,8 +1286,9 @@ function drawForecast(box, body, age, shown) {
         .filter(([, t]) => num(t) !== null && t > n).sort((a, b) => a[1] - b[1]).slice(0, 2);
     if (sun.length)
         box.append(el("p", "small", sun.map(([w, t]) => w + " " + clock(t, false, undefined, tz)).join(" · ")));
-    const pr = f.hourly.precipitation_probability.slice(0, 24).map(num);
-    const temps = f.hourly.temperature_2m.slice(0, 24).map(num).filter((x) => x !== null);
+    const next = nextHours(f.hourly, n), pr = next.rain;
+    const span24 = !pr.length ? "hours" : pr.length === 1 ? "hour" : pr.length + " hours";
+    const temps = next.temp.filter((x) => x !== null);
     const W = 24 * 12, H = 60;
     const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     svg.setAttribute("viewBox", "0 0 " + W + " " + (H + 16));
@@ -1306,7 +1307,7 @@ function drawForecast(box, body, age, shown) {
             rect.setAttribute("height", String(h));
             svg.append(rect);
         }
-        const at = num(f.hourly.time[i]);
+        const at = next.time[i];
         if (i % 6 === 0 && at !== null) {
             const t = document.createElementNS(svg.namespaceURI, "text");
             t.setAttribute("x", String(i * 12 + 1));
@@ -1316,9 +1317,9 @@ function drawForecast(box, body, age, shown) {
         }
     });
     const top = peak < 0 ? null : pr[peak], all = pr.every((p) => p !== null);
-    svg.setAttribute("aria-label", top === null ? "Chance of rain not reported" : "Chance of rain over the next 24 hours, highest " + Math.round(top) + "%");
-    box.append(el("h3", "", "Next 24 hours" + (temps.length ? " · " + Math.round(Math.min(...temps)) + "–" + Math.round(Math.max(...temps)) + u : "")), svg, el("p", top !== null && top >= 10 ? "rain" : "small", top === null ? "Rain chance not reported"
-        : top >= 10 ? "Rain chance by hour, highest " + Math.round(top) + "% around " + clock(f.hourly.time[peak], false, undefined, tz)
+    svg.setAttribute("aria-label", top === null ? "Chance of rain not reported" : "Chance of rain over the next " + span24 + ", highest " + Math.round(top) + "%");
+    box.append(el("h3", "", "Next " + span24 + (temps.length ? " · " + Math.round(Math.min(...temps)) + "–" + Math.round(Math.max(...temps)) + u : "")), ...(pr.length ? [svg] : []), el("p", top !== null && top >= 10 ? "rain" : "small", top === null ? (pr.length || f.hourly.time.length < 2 ? "Rain chance not reported" : "No hours left in this forecast")
+        : top >= 10 ? "Rain chance by hour, highest " + Math.round(top) + "% around " + clock(next.time[peak], false, undefined, tz)
             : all ? "Rain chance by hour stays under 10%: no rain expected" : "Rain chance by hour under 10% where reported"));
     const mins = f.daily.temperature_2m_min.map(num), maxs = f.daily.temperature_2m_max.map(num);
     const lows = mins.filter((x) => x !== null), highs = maxs.filter((x) => x !== null);

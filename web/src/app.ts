@@ -1,7 +1,7 @@
 // LowPingNews web: the page. Every piece of downloaded text goes in through
 // textContent, never as HTML.
 import type { Tide, CurrentStation, Flows, Why } from "./core.js";
-import { APP_VERSION, SHOW, Digest, Item, Alert, Article, Arrival, Step, takeLines, backoff, covers, tabName, isHeadline, parseDigest, parseArticle, staleness, ago, adoptWindow, moreWindow, clock, wmo, restOfDay, placeParts, placeFits, liveAlerts, preprintId, abstractFile, parseAbstractDoc, newerVersion, paperId, moon, tileKey, tideLevel, parseTile, parsePredictions, parseCurrents, flowAt, compass, nearWindow, round5, HOLD_FT, parseWhy, whyText } from "./core.js";
+import { APP_VERSION, SHOW, Digest, Item, Alert, Article, Arrival, Step, takeLines, backoff, covers, tabName, isHeadline, parseDigest, parseArticle, staleness, ago, adoptWindow, moreWindow, clock, wmo, nextHours, restOfDay, placeParts, placeFits, liveAlerts, preprintId, abstractFile, parseAbstractDoc, newerVersion, paperId, moon, tileKey, tideLevel, parseTile, parsePredictions, parseCurrents, flowAt, compass, nearWindow, round5, HOLD_FT, parseWhy, whyText } from "./core.js";
 
 type Kids = (Node | string | null | undefined | false)[];
 function el(tag: string, cls?: string, ...kids: Kids): HTMLElement {
@@ -1047,7 +1047,7 @@ function renderForecast(sp: Spot, box: HTMLElement, force: boolean): Promise<boo
   const key = sp.lat.toFixed(3) + "," + sp.lon.toFixed(3) + (US ? ",f" : ",c");
   const url = "https://api.open-meteo.com/v1/forecast?latitude=" + sp.lat.toFixed(4) + "&longitude=" + sp.lon.toFixed(4) +
     "&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m,wind_gusts_10m,relative_humidity_2m,is_day" +
-    // 25 hours: just after midnight, the last hour of today is the one stamped next midnight
+    // 25 hours: each one's rain is stamped with its end, so 24 from now takes 25
     "&hourly=precipitation_probability,temperature_2m,weather_code&forecast_hours=25" +
     "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset" +
     "&forecast_days=7&timezone=auto&timeformat=unixtime" + (US ? "&temperature_unit=fahrenheit&wind_speed_unit=mph" : "");
@@ -1093,9 +1093,11 @@ function drawForecast(box: HTMLElement, body: unknown, age: number, shown: Shown
   const sun = [...f.daily.sunrise.map((t) => ["Sunrise", t] as [string, number]), ...f.daily.sunset.map((t) => ["Sunset", t] as [string, number])]
     .filter(([, t]) => num(t) !== null && t > n).sort((a, b) => a[1] - b[1]).slice(0, 2);
   if (sun.length) box.append(el("p", "small", sun.map(([w, t]) => w + " " + clock(t, false, undefined, tz)).join(" · ")));
-  // the next 24 hours: rain chance as bars (none where it was not reported), labelled every six hours
-  const pr = f.hourly.precipitation_probability.slice(0, 24).map(num);
-  const temps = f.hourly.temperature_2m.slice(0, 24).map(num).filter((x): x is number => x !== null);
+  // the next 24 hours, or as many as a saved forecast has left: rain chance as bars (none where it
+  // was not reported), each over the hour it is for and starting with this one, labelled every six
+  const next = nextHours(f.hourly, n), pr = next.rain;
+  const span24 = !pr.length ? "hours" : pr.length === 1 ? "hour" : pr.length + " hours";
+  const temps = next.temp.filter((x): x is number => x !== null);
   const W = 24 * 12, H = 60;
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.setAttribute("viewBox", "0 0 " + W + " " + (H + 16));
@@ -1111,7 +1113,7 @@ function drawForecast(box: HTMLElement, body: unknown, age: number, shown: Shown
       rect.setAttribute("y", String(H - h)); rect.setAttribute("height", String(h));
       svg.append(rect);
     }
-    const at = num(f.hourly.time[i]);
+    const at = next.time[i];
     if (i % 6 === 0 && at !== null) {
       const t = document.createElementNS(svg.namespaceURI, "text");
       t.setAttribute("x", String(i * 12 + 1)); t.setAttribute("y", String(H + 13));
@@ -1120,12 +1122,12 @@ function drawForecast(box: HTMLElement, body: unknown, age: number, shown: Shown
     }
   });
   const top = peak < 0 ? null : pr[peak] as number, all = pr.every((p) => p !== null);
-  svg.setAttribute("aria-label", top === null ? "Chance of rain not reported" : "Chance of rain over the next 24 hours, highest " + Math.round(top) + "%");
-  box.append(el("h3", "", "Next 24 hours" + (temps.length ? " · " + Math.round(Math.min(...temps)) + "–" + Math.round(Math.max(...temps)) + u : "")), svg,
+  svg.setAttribute("aria-label", top === null ? "Chance of rain not reported" : "Chance of rain over the next " + span24 + ", highest " + Math.round(top) + "%");
+  box.append(el("h3", "", "Next " + span24 + (temps.length ? " · " + Math.round(Math.min(...temps)) + "–" + Math.round(Math.max(...temps)) + u : "")), ...(pr.length ? [svg] : []),
     // the bars are the chance of rain, under a heading that gives temperatures: the caption says which is which
     el("p", top !== null && top >= 10 ? "rain" : "small",
-       top === null ? "Rain chance not reported"
-       : top >= 10 ? "Rain chance by hour, highest " + Math.round(top) + "% around " + clock(f.hourly.time[peak], false, undefined, tz)
+       top === null ? (pr.length || f.hourly.time.length < 2 ? "Rain chance not reported" : "No hours left in this forecast")
+       : top >= 10 ? "Rain chance by hour, highest " + Math.round(top) + "% around " + clock(next.time[peak] as number, false, undefined, tz)
        : all ? "Rain chance by hour stays under 10%: no rain expected" : "Rain chance by hour under 10% where reported"));
   // seven days: a day the service gave no date for is left out; a missing number shows as a dash
   const mins = f.daily.temperature_2m_min.map(num), maxs = f.daily.temperature_2m_max.map(num);
