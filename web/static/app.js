@@ -1,4 +1,4 @@
-import { APP_VERSION, SHOW, Arrival, takeLines, backoff, covers, tabName, isHeadline, parseDigest, parseArticle, staleness, ago, adoptWindow, moreWindow, clock, wmo, placeParts, placeFits, liveAlerts, preprintId, abstractFile, parseAbstractDoc, newerVersion, paperId, moon, tileKey, tideLevel, parseTile, parsePredictions, parseCurrents, flowAt, compass, nearWindow, round5, HOLD_FT, parseWhy, whyText } from "./core.js";
+import { APP_VERSION, SHOW, Arrival, takeLines, backoff, covers, tabName, isHeadline, parseDigest, parseArticle, staleness, ago, adoptWindow, moreWindow, clock, wmo, restOfDay, placeParts, placeFits, liveAlerts, preprintId, abstractFile, parseAbstractDoc, newerVersion, paperId, moon, tileKey, tideLevel, parseTile, parsePredictions, parseCurrents, flowAt, compass, nearWindow, round5, HOLD_FT, parseWhy, whyText } from "./core.js";
 function el(tag, cls, ...kids) {
     const e = document.createElement(tag);
     if (cls)
@@ -1239,10 +1239,12 @@ function renderForecast(sp, box, force) {
     const key = sp.lat.toFixed(3) + "," + sp.lon.toFixed(3) + (US ? ",f" : ",c");
     const url = "https://api.open-meteo.com/v1/forecast?latitude=" + sp.lat.toFixed(4) + "&longitude=" + sp.lon.toFixed(4) +
         "&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m,wind_gusts_10m,relative_humidity_2m,is_day" +
-        "&hourly=precipitation_probability,temperature_2m&forecast_hours=24" +
+        "&hourly=precipitation_probability,temperature_2m,weather_code&forecast_hours=25" +
         "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset" +
         "&forecast_days=7&timezone=auto&timeformat=unixtime" + (US ? "&temperature_unit=fahrenheit&wind_speed_unit=mph" : "");
-    return freshJSON("wx", key, url, 1800, force, () => box.isConnected, isForecast, (body, age, shown) => drawForecast(box, body, age, shown));
+    const had = store("wx", null);
+    const lacks = !!had && isForecast(had.body) && !had.body.hourly.weather_code;
+    return freshJSON("wx", key, url, 1800, force || lacks, () => box.isConnected, isForecast, (body, age, shown) => drawForecast(box, body, age, shown));
 }
 function isForecast(b) {
     const f = b;
@@ -1322,11 +1324,18 @@ function drawForecast(box, body, age, shown) {
     const lows = mins.filter((x) => x !== null), highs = maxs.filter((x) => x !== null);
     const lo = Math.min(...lows), hi = Math.max(...highs), span = (hi - lo) || 1;
     const days = el("div", "days");
+    const dayName = (t) => new Date(t * 1000).toLocaleDateString(undefined, { weekday: "short", timeZone: tz });
+    const left = restOfDay(f.daily.time, f.hourly, n);
+    let differs = false;
     f.daily.time.forEach((t, i) => {
         if (num(t) === null)
             return;
-        const dw = wmo(f.daily.weather_code[i]);
-        const a = mins[i], b = maxs[i], rain = num(f.daily.precipitation_probability_max[i]);
+        const today = left && left.day === i ? left : null;
+        const allDay = num(f.daily.precipitation_probability_max[i]);
+        const dw = wmo(today ? today.code : f.daily.weather_code[i]);
+        const a = mins[i], b = maxs[i], rain = today ? today.rain : allDay;
+        if (today && (today.code !== f.daily.weather_code[i] || rain !== allDay))
+            differs = true;
         const bar = el("span", "range", el("i"));
         const inner = bar.firstChild;
         if (a !== null && b !== null && isFinite(lo) && isFinite(hi)) {
@@ -1335,9 +1344,11 @@ function drawForecast(box, body, age, shown) {
         }
         else
             inner.hidden = true;
-        days.append(el("div", "day", el("span", "d", new Date(t * 1000).toLocaleDateString(undefined, { weekday: "short", timeZone: tz })), el("span", "i", dw.icon), el("span", "w", dw.word), el("span", "t", deg(a)), bar, el("span", "t", deg(b)), el("span", rain !== null && rain >= 10 ? "p wet" : "p", rain === null ? "–" : Math.round(rain) + "%")));
+        days.append(el("div", "day", el("span", "d", dayName(t)), el("span", "i", dw.icon), el("span", "w", dw.word), el("span", "t", deg(a)), bar, el("span", "t", deg(b)), el("span", rain !== null && rain >= 10 ? "p wet" : "p", rain === null ? "–" : Math.round(rain) + "%")));
     });
     box.append(el("h3", "", "7 days"), days);
+    if (left && differs)
+        box.append(el("p", "small", dayName(f.daily.time[left.day]) + "\u2019s weather and rain chance are for the rest of today"));
 }
 function start() {
     $("refresh").onclick = () => {

@@ -459,5 +459,82 @@ test("a page's own copy of its headline is spotted, real text is not", () => {
   assert.ok(!C.isHeadline("", t) && !C.isHeadline(t, ""));
   assert.ok(C.isHeadline("Café owners fight the new rent rules in the city centre", "Cafe owners fight the new rent rules in the city centre"), "accents");
 });
+// ---- today's row: the hours still ahead, not the whole day
+// 30 December 2026 in Huntington NY, hour by hour as Open-Meteo gave it: snow
+// from 3 to 8 AM, heavy (75) in the hour to 6, then clear. The day's own figures
+// were "75, 91%", and the app still said "Heavy Snow 90%" under a clear afternoon sky.
+const HR = 3600, D0 = 1798606800;                      // that day's midnight in New York
+const STARTS = Array.from({ length: 7 }, (_, i) => D0 + i * 86400);
+const SNOW = [3, 3, 3, 3, 73, 73, 75, 73, 71, 1, 1, 1, ...Array(60).fill(0)];
+const CHANCE = [4, 5, 11, 27, 58, 88, 91, 51, 9, 1, ...Array(62).fill(0)];
+// what the app asks for: 25 hours, from the hour it is now
+const asked = (t, codes = SNOW, rains = CHANCE, n = 25) => {
+  const k = Math.floor((t - D0) / HR), idx = Array.from({ length: n }, (_, i) => k + i);
+  return { time: idx.map((i) => D0 + i * HR), weather_code: idx.map((i) => codes[i]), precipitation_probability: idx.map((i) => rains[i]) };
+};
+const hm = (h, m = 0) => D0 + h * HR + m * 60;
+test("today's row: this morning's snow is not this afternoon's weather", () => {
+  const row = (h, m) => C.restOfDay(STARTS, asked(hm(h, m)), hm(h, m));
+  assert.deepEqual(row(13, 51), { day: 0, code: 0, rain: 0 }, "clear for the rest of the day");
+  assert.deepEqual(row(5, 30), { day: 0, code: 75, rain: 91 }, "falling now: it stays");
+  assert.deepEqual(row(6, 0), { day: 0, code: 73, rain: 51 }, "the hour stamped 6 AM is over at 6 AM");
+  assert.deepEqual(row(7, 30), { day: 0, code: 71, rain: 9 }, "the last light snow");
+  assert.deepEqual(row(8, 0), { day: 0, code: 1, rain: 1 });
+});
+test("today's row: snow still to come tonight is kept, tomorrow's is not", () => {
+  const codes = Array(72).fill(0), rains = Array(72).fill(0);
+  codes[22] = 75; rains[22] = 80;
+  assert.deepEqual(C.restOfDay(STARTS, asked(hm(13, 51), codes, rains), hm(13, 51)), { day: 0, code: 75, rain: 80 });
+  codes[22] = 0; rains[22] = 0; codes[24] = 73; rains[24] = 60; codes[25] = 75; rains[25] = 90;
+  for (const [h, m] of [[13, 51], [23, 0], [23, 30], [23, 59]])
+    assert.deepEqual(C.restOfDay(STARTS, asked(hm(h, m), codes, rains), hm(h, m)), { day: 0, code: 73, rain: 60 },
+                     "11 PM to midnight is today, midnight to 1 AM is not (" + h + ":" + m + ")");
+});
+test("today's row: right at every minute of the day, from a forecast just fetched", () => {
+  for (let m = 0; m < 1440; m++) {
+    const t = hm(0, m), left = [];
+    for (let k = 0; k <= 24; k++) if (D0 + k * HR > t) left.push(k);
+    const r = C.restOfDay(STARTS, asked(t), t);
+    assert.ok(r, "no answer at minute " + m);
+    assert.deepEqual([r.day, r.rain], [0, Math.max(...left.map((k) => CHANCE[k]))], "minute " + m);
+    assert.ok(left.some((k) => SNOW[k] === r.code), "minute " + m);
+    if (t >= hm(8)) assert.ok(r.code < 70, "no snow once it is over (minute " + m + ")");
+  }
+});
+test("today's row: the worst condition by severity, not by its number", () => {
+  const worst = (...cs) => C.restOfDay([0, 86400], { time: cs.map((_, i) => 86400 - i * HR), weather_code: cs, precipitation_probability: cs.map(() => 5) },
+                                       86400 - cs.length * HR).code;
+  assert.equal(worst(80, 75), 75, "heavy snow is worse than light showers");
+  assert.equal(worst(82, 95), 95);
+  assert.equal(worst(45, 3, 0), 45);
+});
+test("today's row: hours missing from the forecast are never guessed", () => {
+  const t = hm(13, 51), whole = asked(t);
+  assert.equal(C.restOfDay(STARTS, asked(hm(-9)), hm(9)), null, "saved yesterday afternoon: it ends at 3 PM today");
+  assert.equal(C.restOfDay(STARTS, { ...whole, weather_code: undefined }, t), null, "saved by 9.9, which did not ask");
+  assert.equal(C.restOfDay(STARTS, { ...whole, weather_code: whole.weather_code.map((c, i) => (i === 5 ? null : c)) }, t), null);
+  assert.deepEqual(C.restOfDay(STARTS, { ...whole, precipitation_probability: whole.precipitation_probability.map((c, i) => (i === 5 ? null : c)) }, t),
+                   { day: 0, code: 0, rain: null }, "a rain chance not reported shows as a dash, never as dry");
+  assert.equal(C.restOfDay(STARTS, whole, D0 - 1), null, "before the first day");
+  assert.equal(C.restOfDay(STARTS, whole, D0 + 7 * 86400), null, "after the last");
+  assert.deepEqual(C.restOfDay(STARTS, asked(hm(24 + 9)), hm(24 + 9)), { day: 1, code: 0, rain: 0 }, "today can be the second row of a saved forecast");
+});
+test("today's row: a day of 25 hours, when the clocks go back", () => {
+  const s = 1793505600, starts = [s, s + 90000, s + 176400];            // 1 November 2026 in New York
+  const time = Array.from({ length: 25 }, (_, i) => s + (23 + i) * HR), code = time.map((t) => (t === s + 25 * HR ? 71 : t > s + 25 * HR ? 75 : 0));
+  assert.deepEqual(C.restOfDay(starts, { time, weather_code: code, precipitation_probability: time.map(() => 20) }, s + 24.5 * HR),
+                   { day: 0, code: 71, rain: 20 });
+});
+test("today's row: nothing a reply could hold makes it throw", () => {
+  let seed = 99;
+  const rnd = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff);
+  const atoms = [null, undefined, true, "", "x", NaN, Infinity, -1, 0, 1e308, D0, D0 + HR, D0 + 86400, 75, [], {}];
+  const pick = () => atoms[Math.floor(rnd() * atoms.length)];
+  const list = () => (rnd() < 0.2 ? pick() : Array.from({ length: Math.floor(rnd() * 30) }, pick));
+  for (let n = 0; n < 5000; n++) {
+    const r = C.restOfDay(list(), rnd() < 0.1 ? pick() : { time: list(), weather_code: list(), precipitation_probability: list() }, D0 + rnd() * 90000);
+    if (r) assert.ok(Number.isInteger(r.day) && isFinite(r.code) && (r.rain === null || isFinite(r.rain)), JSON.stringify(r));
+  }
+});
 console.log("web core tests\n  " + ran + " run, " + failed + " failed");
 process.exit(failed ? 1 : 0);

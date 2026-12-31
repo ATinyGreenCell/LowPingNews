@@ -1,4 +1,4 @@
-export const APP_VERSION = "9.9";
+export const APP_VERSION = "10.0";
 export const SHOW = 10;
 export const MORE = 10;
 const ANSI = /(?:\x1b\[|\x9b)[0-?]*[ -\/]*[@-~]|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]{0,2000}(?:\x07|\x1b\\|\x9c)?|\x1b[@-Z\\\-_]/g;
@@ -307,6 +307,37 @@ export function wmo(code, day = true) {
     if (!day && (c === 0 || c === 1))
         return { word: w[0], icon: "\ud83c\udf19" };
     return { word: w[0], icon: w[1] };
+}
+const SEVERITY = {
+    0: 0, 1: 1, 2: 2, 3: 3, 45: 4, 48: 4, 51: 5, 53: 6, 55: 7, 56: 8, 57: 8,
+    61: 6, 63: 8, 65: 10, 66: 11, 67: 11, 71: 7, 73: 9, 75: 11, 77: 6,
+    80: 7, 81: 9, 82: 11, 85: 9, 86: 11, 95: 13, 96: 14, 99: 14,
+};
+const severity = (c) => { var _a; return (_a = SEVERITY[c]) !== null && _a !== void 0 ? _a : Math.floor(c / 10); };
+export function restOfDay(days, hourly, t) {
+    var _a, _b, _c;
+    const nums = (x) => (Array.isArray(x) ? x.map((v) => (typeof v === "number" && isFinite(v) ? v : null)) : []);
+    const h = (hourly && typeof hourly === "object" ? hourly : {});
+    const starts = nums(days), times = nums(h.time), codes = nums(h.weather_code), rains = nums(h.precipitation_probability);
+    let day = -1;
+    starts.forEach((s, i) => { if (s !== null && s <= t)
+        day = i; });
+    if (day < 0)
+        return null;
+    const end = (_a = starts[day + 1]) !== null && _a !== void 0 ? _a : starts[day] + 86400;
+    let hours = 0, code = -1, rain = 0;
+    for (let i = 0; i < times.length; i++) {
+        const at = times[i], c = (_b = codes[i]) !== null && _b !== void 0 ? _b : null, r = (_c = rains[i]) !== null && _c !== void 0 ? _c : null;
+        if (at === null || at <= t || at > end)
+            continue;
+        if (c === null)
+            return null;
+        hours++;
+        if (code < 0 || severity(c) > severity(code))
+            code = c;
+        rain = rain === null || r === null ? null : Math.max(rain, r);
+    }
+    return hours > 0 && hours >= Math.ceil((end - t) / 3600) ? { day, code, rain } : null;
 }
 const US_STATES = Object.fromEntries(("AL Alabama|AK Alaska|AZ Arizona|AR Arkansas|CA California|CO Colorado|CT Connecticut|DE Delaware|" +
     "DC District of Columbia|FL Florida|GA Georgia|HI Hawaii|ID Idaho|IL Illinois|IN Indiana|IA Iowa|" +

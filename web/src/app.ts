@@ -1,7 +1,7 @@
 // LowPingNews web: the page. Every piece of downloaded text goes in through
 // textContent, never as HTML.
 import type { Tide, CurrentStation, Flows, Why } from "./core.js";
-import { APP_VERSION, SHOW, Digest, Item, Alert, Article, Arrival, Step, takeLines, backoff, covers, tabName, isHeadline, parseDigest, parseArticle, staleness, ago, adoptWindow, moreWindow, clock, wmo, placeParts, placeFits, liveAlerts, preprintId, abstractFile, parseAbstractDoc, newerVersion, paperId, moon, tileKey, tideLevel, parseTile, parsePredictions, parseCurrents, flowAt, compass, nearWindow, round5, HOLD_FT, parseWhy, whyText } from "./core.js";
+import { APP_VERSION, SHOW, Digest, Item, Alert, Article, Arrival, Step, takeLines, backoff, covers, tabName, isHeadline, parseDigest, parseArticle, staleness, ago, adoptWindow, moreWindow, clock, wmo, restOfDay, placeParts, placeFits, liveAlerts, preprintId, abstractFile, parseAbstractDoc, newerVersion, paperId, moon, tileKey, tideLevel, parseTile, parsePredictions, parseCurrents, flowAt, compass, nearWindow, round5, HOLD_FT, parseWhy, whyText } from "./core.js";
 
 type Kids = (Node | string | null | undefined | false)[];
 function el(tag: string, cls?: string, ...kids: Kids): HTMLElement {
@@ -1037,7 +1037,8 @@ function drawAlerts(box: HTMLElement, body: unknown, age: number, shown: Shown, 
 interface Forecast {
   timezone?: string;
   current?: Record<string, number>;
-  hourly?: { time: number[]; precipitation_probability: number[]; temperature_2m: number[] };
+  hourly?: { time: number[]; precipitation_probability: number[]; temperature_2m: number[];
+             weather_code?: number[] };                     // missing from forecasts saved by 9.9 and before
   daily?: { time: number[]; weather_code: number[]; temperature_2m_max: number[]; temperature_2m_min: number[];
             precipitation_probability_max: number[]; sunrise: number[]; sunset: number[] };
 }
@@ -1046,10 +1047,15 @@ function renderForecast(sp: Spot, box: HTMLElement, force: boolean): Promise<boo
   const key = sp.lat.toFixed(3) + "," + sp.lon.toFixed(3) + (US ? ",f" : ",c");
   const url = "https://api.open-meteo.com/v1/forecast?latitude=" + sp.lat.toFixed(4) + "&longitude=" + sp.lon.toFixed(4) +
     "&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m,wind_gusts_10m,relative_humidity_2m,is_day" +
-    "&hourly=precipitation_probability,temperature_2m&forecast_hours=24" +
+    // 25 hours: just after midnight, the last hour of today is the one stamped next midnight
+    "&hourly=precipitation_probability,temperature_2m,weather_code&forecast_hours=25" +
     "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset" +
     "&forecast_days=7&timezone=auto&timeformat=unixtime" + (US ? "&temperature_unit=fahrenheit&wind_speed_unit=mph" : "");
-  return freshJSON("wx", key, url, 1800, force, () => box.isConnected, isForecast, (body, age, shown) => drawForecast(box, body, age, shown));
+  // one saved without hourly conditions cannot say what is left of today: it is
+  // shown while a new one is fetched, however recent it is
+  const had = store<Cached | null>("wx", null);
+  const lacks = !!had && isForecast(had.body) && !had.body.hourly.weather_code;
+  return freshJSON("wx", key, url, 1800, force || lacks, () => box.isConnected, isForecast, (body, age, shown) => drawForecast(box, body, age, shown));
 }
 type FullForecast = Required<Pick<Forecast, "current" | "hourly" | "daily">> & Forecast;
 function isForecast(b: unknown): b is FullForecast {
@@ -1126,10 +1132,17 @@ function drawForecast(box: HTMLElement, body: unknown, age: number, shown: Shown
   const lows = mins.filter((x): x is number => x !== null), highs = maxs.filter((x): x is number => x !== null);
   const lo = Math.min(...lows), hi = Math.max(...highs), span = (hi - lo) || 1;
   const days = el("div", "days");
+  const dayName = (t: number): string => new Date(t * 1000).toLocaleDateString(undefined, { weekday: "short", timeZone: tz });
+  // today's row is for the hours still ahead, not for snow that fell this morning
+  const left = restOfDay(f.daily.time, f.hourly, n);
+  let differs = false;
   f.daily.time.forEach((t, i) => {
     if (num(t) === null) return;
-    const dw = wmo(f.daily.weather_code[i]);
-    const a = mins[i], b = maxs[i], rain = num(f.daily.precipitation_probability_max[i]);
+    const today = left && left.day === i ? left : null;
+    const allDay = num(f.daily.precipitation_probability_max[i]);
+    const dw = wmo(today ? today.code : f.daily.weather_code[i]);
+    const a = mins[i], b = maxs[i], rain = today ? today.rain : allDay;
+    if (today && (today.code !== f.daily.weather_code[i] || rain !== allDay)) differs = true;
     const bar = el("span", "range", el("i"));
     const inner = bar.firstChild as HTMLElement;
     if (a !== null && b !== null && isFinite(lo) && isFinite(hi)) {
@@ -1137,12 +1150,12 @@ function drawForecast(box: HTMLElement, body: unknown, age: number, shown: Shown
       inner.style.width = Math.max(4, (b - a) / span * 100).toFixed(1) + "%";
     } else inner.hidden = true;
     days.append(el("div", "day",
-      el("span", "d", new Date(t * 1000).toLocaleDateString(undefined, { weekday: "short", timeZone: tz })),
-      el("span", "i", dw.icon), el("span", "w", dw.word),
+      el("span", "d", dayName(t)), el("span", "i", dw.icon), el("span", "w", dw.word),
       el("span", "t", deg(a)), bar, el("span", "t", deg(b)),
       el("span", rain !== null && rain >= 10 ? "p wet" : "p", rain === null ? "–" : Math.round(rain) + "%")));
   });
   box.append(el("h3", "", "7 days"), days);
+  if (left && differs) box.append(el("p", "small", dayName(f.daily.time[left.day]) + "\u2019s weather and rain chance are for the rest of today"));
 }
 
 // ---- start --------------------------------------------------------------

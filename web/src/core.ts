@@ -1,7 +1,7 @@
 // LowPingNews web: logic with no browser in it, so it can be tested in Node.
 // Everything downloaded is untrusted: parsed strictly, bounded, never HTML.
 
-export const APP_VERSION = "9.9";
+export const APP_VERSION = "10.0";
 export const SHOW = 10;          // stories shown at first
 export const MORE = 10;          // ...and added per "more"
 
@@ -327,6 +327,45 @@ export function wmo(code: unknown, day = true): { word: string; icon: string } {
   const w = WMO[c] || ["Unknown", "\u2754"];
   if (!day && (c === 0 || c === 1)) return { word: w[0], icon: "\ud83c\udf19" };
   return { word: w[0], icon: w[1] };
+}
+
+// How bad each condition is. The codes are not in that order themselves: 80
+// (light showers) is milder than 75 (heavy snow). The terminal app ranks them
+// the same way (SEV in news); a test keeps the two alike.
+const SEVERITY: Record<number, number> = {
+  0: 0, 1: 1, 2: 2, 3: 3, 45: 4, 48: 4, 51: 5, 53: 6, 55: 7, 56: 8, 57: 8,
+  61: 6, 63: 8, 65: 10, 66: 11, 67: 11, 71: 7, 73: 9, 75: 11, 77: 6,
+  80: 7, 81: 9, 82: 11, 85: 9, 86: 11, 95: 13, 96: 14, 99: 14,
+};
+const severity = (c: number): number => SEVERITY[c] ?? Math.floor(c / 10);
+
+/** What is left of today. The service's figures for a day run midnight to
+ *  midnight, so snow that fell at 5 AM would call the day "Heavy Snow, 90%"
+ *  until midnight. Gives today's place in the list of days, the worst condition
+ *  still to come and the highest rain chance (null: not reported) - or null if
+ *  the forecast lacks the conditions for any hour left (a saved one may), and
+ *  the whole day's figures stand.
+ *  An hour's figures are for the 60 minutes BEFORE its time: the one stamped
+ *  2 PM is over at 2 PM, and the one stamped midnight is still today's. */
+export function restOfDay(days: unknown, hourly: unknown, t: number): { day: number; code: number; rain: number | null } | null {
+  const nums = (x: unknown): (number | null)[] =>
+    (Array.isArray(x) ? x.map((v) => (typeof v === "number" && isFinite(v) ? v : null)) : []);
+  const h = (hourly && typeof hourly === "object" ? hourly : {}) as Record<string, unknown>;
+  const starts = nums(days), times = nums(h.time), codes = nums(h.weather_code), rains = nums(h.precipitation_probability);
+  let day = -1;
+  starts.forEach((s, i) => { if (s !== null && s <= t) day = i; });
+  if (day < 0) return null;
+  const end = starts[day + 1] ?? (starts[day] as number) + 86400;      // the next day's start: a day can be 23 or 25 hours
+  let hours = 0, code = -1, rain: number | null = 0;
+  for (let i = 0; i < times.length; i++) {
+    const at = times[i], c = codes[i] ?? null, r = rains[i] ?? null;
+    if (at === null || at <= t || at > end) continue;
+    if (c === null) return null;
+    hours++;
+    if (code < 0 || severity(c) > severity(code)) code = c;
+    rain = rain === null || r === null ? null : Math.max(rain, r);
+  }
+  return hours > 0 && hours >= Math.ceil((end - t) / 3600) ? { day, code, rain } : null;
 }
 
 const US_STATES: Record<string, string> = Object.fromEntries((

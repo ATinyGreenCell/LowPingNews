@@ -340,7 +340,8 @@ first chronologically, with a countdown once it is under three hours away.
 
 One gzipped Open-Meteo call, cached 30 minutes, about 660 bytes. Today's rain
 figure and icon cover only the hours still ahead — the API's daily values run
-midnight to midnight and would otherwise report rain that already fell.
+midnight to midnight and would otherwise report rain that already fell. The web
+app's 7 days do the same for today.
 
 By default the location **follows the device**: if the stored fix is over 30
 minutes old it is quietly refreshed using the network provider, which is instant

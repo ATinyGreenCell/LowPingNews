@@ -551,6 +551,10 @@ def t_weather_severity_is_ranked_not_maxed(env, srv):
     assert m.WMO[m.worst([75, 80])][0] == "Heavy Snow"
     assert m.WMO[m.worst([95, 82])][0] == "Thunderstorm"
     assert m.WMO[m.worst([45, 3])][0] == "Fog"
+    # the web app picks the worst of today's remaining hours by the same ranking
+    core = io.open(os.path.join(HERE, "web", "src", "core.ts"), encoding="utf-8").read()
+    table = re.search(r"const SEVERITY[^{]*\{([^}]*)\}", core).group(1)
+    assert dict((int(c), int(s)) for c, s in re.findall(r"(\d+): (\d+)", table)) == m.SEV
 
 
 @test
